@@ -3,12 +3,29 @@
 #include <string.h>
 #include <signal.h>
 #include <math.h>
+#include <time.h>
 #include "config.h"
 #include "types.h"
 #include "node_manager.h"
 #include "data_interpolation.h"
+#include "soil_classifier.h"
 #include "../common/temperature_compensation.h"
 #include "../common/kalman_filter.h"
+
+static const uint16_t CRC16_TABLE[256] = {
+    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
+    0x8108, 0x9129, 0xA14A, 0xB16B, 0xC18C, 0xD1AD, 0xE1CE, 0xF1EF,
+    0x1231, 0x0210, 0x3273, 0x2252, 0x52B5, 0x4294, 0x72F7, 0x62D6,
+    0x9339, 0x8318, 0xB37B, 0xA35A, 0xD3BD, 0xC39C, 0xF3FF, 0xE3DE
+};
+
+static uint16_t LoRa_CalculateCRC(uint8_t* data, uint8_t length) {
+    uint16_t crc = 0xFFFF;
+    for (uint8_t i = 0; i < length; i++) {
+        crc = (crc << 8) ^ CRC16_TABLE[((crc >> 8) ^ data[i]) & 0xFF];
+    }
+    return crc;
+}
 
 static volatile int running = 1;
 
@@ -25,20 +42,30 @@ static void show_drought_index(uint8_t node_id);
 static void show_spline_curve(void);
 static void test_dynamic_calibration(void);
 static void test_kalman_residual(void);
+static void test_spline_interpolation(void);
+static void test_soil_classifier(void);
+static void simulate_soil_type_data(SoilType type, uint8_t sample_count);
+static void show_current_soil_classification(void);
 
 int main(void) {
     signal(SIGINT, signal_handler);
+    srand((unsigned int)time(NULL));
     
-    printf("=== LoRa Gateway for Soil Moisture Monitoring (Enhanced) ===\n");
+    printf("=== LoRa Gateway for Soil Moisture Monitoring (Enhanced v3) ===\n");
     printf("Initializing components...\n");
     
     NodeManager_Init();
     Interpolation_Init();
     TempComp_Init();
     Kalman_InitAll();
+    SoilClassifier_Init();
     
     printf("Initialization complete.\n");
     printf("System ready to receive data from nodes.\n");
+    printf("\nNew Features in v3:\n");
+    printf("  - Adaptive Sampling: 10min (rapid) to 2h (stable)\n");
+    printf("  - Soil Texture Classifier: Sand/Loam/Clay auto-detection\n");
+    printf("  - Dynamic Thresholds: Based on classified soil type\n");
     
     char choice;
     while (running) {
@@ -52,6 +79,11 @@ int main(void) {
         printf("7. Test dynamic temperature calibration\n");
         printf("8. Test Kalman filter residual detection\n");
         printf("9. Test cubic spline interpolation (three-moment method)\n");
+        printf("A. Test Soil Texture Classifier\n");
+        printf("B. Simulate Sandy Soil Data\n");
+        printf("C. Simulate Loamy Soil Data\n");
+        printf("D. Simulate Clayey Soil Data\n");
+        printf("E. Show Current Soil Classification\n");
         printf("0. Exit\n");
         printf("Enter choice: ");
         
@@ -116,12 +148,21 @@ static void process_received_data(LoRaPacket* packet) {
     
     DroughtIndex_AddHistory(packet->node_id, compensated_10cm, compensated_30cm, compensated_50cm);
     
+    uint32_t timestamp = (uint32_t)time(NULL);
+    SoilClassifier_AddData(compensated_10cm, compensated_30cm, compensated_50cm, timestamp);
+    
     printf("Processed data (Kalman + TempComp):\n");
     printf("  10cm: %.2f%%, 30cm: %.2f%%, 50cm: %.2f%%\n",
            compensated_10cm, compensated_30cm, compensated_50cm);
     
     DroughtLevel level = DroughtIndex_GetLevel(packet->node_id);
     printf("  Drought Level: %s\n", DroughtIndex_GetLevelString(level));
+    
+    if (SoilClassifier_HasEnoughData()) {
+        SoilClassificationResult result = SoilClassifier_GetClassification();
+        printf("  Soil Type: %s (confidence: %.1f%%)\n",
+               SoilClassifier_GetTypeString(result.type), result.confidence * 100);
+    }
 }
 
 static void show_drought_index(uint8_t node_id) {
@@ -371,6 +412,164 @@ static void test_spline_interpolation(void) {
     printf("\nSpline interpolation test completed.\n");
 }
 
+static void simulate_soil_type_data(SoilType type, uint8_t sample_count) {
+    const char* type_name = SoilClassifier_GetTypeString(type);
+    printf("\n=== Simulating %s data (%d samples) ===\n", type_name, sample_count);
+    
+    float base_m10, base_m30, base_m50;
+    float variation;
+    float infiltration_factor;
+    float drainage_factor;
+    
+    switch (type) {
+        case SOIL_SAND:
+            base_m10 = 8.0f;
+            base_m30 = 12.0f;
+            base_m50 = 15.0f;
+            variation = 2.0f;
+            infiltration_factor = 1.5f;
+            drainage_factor = 1.2f;
+            break;
+        case SOIL_LOAM:
+            base_m10 = 25.0f;
+            base_m30 = 30.0f;
+            base_m50 = 33.0f;
+            variation = 1.5f;
+            infiltration_factor = 1.0f;
+            drainage_factor = 1.0f;
+            break;
+        case SOIL_CLAY:
+            base_m10 = 35.0f;
+            base_m30 = 40.0f;
+            base_m50 = 43.0f;
+            variation = 1.0f;
+            infiltration_factor = 0.5f;
+            drainage_factor = 0.7f;
+            break;
+        default:
+            return;
+    }
+    
+    float simulated_rain = 0.0f;
+    
+    for (uint8_t i = 0; i < sample_count; i++) {
+        float noise_10 = ((float)(rand() % 200) - 100.0f) / 100.0f * variation;
+        float noise_30 = ((float)(rand() % 200) - 100.0f) / 100.0f * variation * 0.8f;
+        float noise_50 = ((float)(rand() % 200) - 100.0f) / 100.0f * variation * 0.6f;
+        
+        float m10 = base_m10 + noise_10 + simulated_rain * infiltration_factor;
+        float m30 = base_m30 + noise_30 + simulated_rain * infiltration_factor * 0.7f;
+        float m50 = base_m50 + noise_50 + simulated_rain * infiltration_factor * 0.5f;
+        
+        m10 = m10 - simulated_rain * drainage_factor * 0.3f;
+        
+        if (i > sample_count / 2 && i < sample_count / 2 + 5) {
+            simulated_rain = 5.0f;
+        } else {
+            simulated_rain = simulated_rain * 0.8f;
+            if (simulated_rain < 0.1f) simulated_rain = 0.0f;
+        }
+        
+        uint32_t timestamp = (uint32_t)time(NULL) + i * 30 * 60;
+        SoilClassifier_AddData(m10, m30, m50, timestamp);
+        
+        if (i % 5 == 0 || i == sample_count - 1) {
+            printf("  Sample %d: 10cm=%.1f%%, 30cm=%.1f%%, 50cm=%.1f%%\n",
+                   i + 1, m10, m30, m50);
+        }
+    }
+    
+    printf("\nSimulation complete. Data added to classifier.\n");
+    
+    if (SoilClassifier_HasEnoughData()) {
+        SoilTextureFeatures features;
+        SoilClassifier_ExtractFeatures(&features);
+        SoilClassifier_PrintFeatures(&features);
+        
+        TextureScores scores = SoilClassifier_CalculateScores(&features);
+        SoilClassifier_PrintScores(&scores);
+        
+        SoilClassificationResult result = SoilClassifier_GetClassification();
+        SoilClassifier_PrintResult(&result);
+        
+        if (result.type == type) {
+            printf("\n✓ Classification CORRECT!\n");
+        } else {
+            printf("\n✗ Classification MISMATCH (expected: %s)\n", type_name);
+        }
+    } else {
+        printf("\nNot enough data yet for classification. Need more samples.\n");
+    }
+}
+
+static void test_soil_classifier(void) {
+    printf("\n=== Testing Soil Texture Classifier ===\n");
+    printf("\nSoil Texture Classification Logic:\n");
+    printf("  Based on 6 key features extracted from time-series data:\n");
+    printf("  1. Water Holding Capacity (avg moisture)\n");
+    printf("  2. Infiltration Rate (water entering top layer)\n");
+    printf("  3. Drainage Rate (water leaving top layer)\n");
+    printf("  4. Moisture Variance (stability indicator)\n");
+    printf("  5. Depth Gradient (vertical distribution)\n");
+    printf("  6. Absolute Moisture Levels\n");
+    
+    printf("\nClassification Thresholds:\n");
+    printf("                   Sand       Loam       Clay\n");
+    printf("  Wilting Point:   5%%        12%%        18%%\n");
+    printf("  Field Capacity: 15%%        28%%        40%%\n");
+    printf("  Saturation:      35%%        45%%        55%%\n");
+    
+    printf("\nUse options B, C, D to simulate specific soil types.\n");
+    printf("Use option E to view current classification status.\n");
+}
+
+static void show_current_soil_classification(void) {
+    printf("\n=== Current Soil Classification Status ===\n");
+    
+    SoilClassificationResult result = SoilClassifier_GetClassification();
+    
+    if (SoilClassifier_HasEnoughData()) {
+        SoilTextureFeatures features;
+        SoilClassifier_ExtractFeatures(&features);
+        SoilClassifier_PrintFeatures(&features);
+        
+        TextureScores scores = SoilClassifier_CalculateScores(&features);
+        SoilClassifier_PrintScores(&scores);
+        
+        SoilClassifier_PrintResult(&result);
+        
+        printf("\nIrrigation Recommendations based on soil type:\n");
+        switch (result.type) {
+            case SOIL_SAND:
+                printf("  - Sandy soil: Frequent, light irrigation (loses water quickly)\n");
+                printf("  - Optimal: 15-20mm every 2-3 days\n");
+                printf("  - Critical: Below 5%% (wilting point)\n");
+                break;
+            case SOIL_LOAM:
+                printf("  - Loamy soil: Balanced irrigation (ideal texture)\n");
+                printf("  - Optimal: 20-25mm every 3-4 days\n");
+                printf("  - Critical: Below 12%% (wilting point)\n");
+                break;
+            case SOIL_CLAY:
+                printf("  - Clay soil: Infrequent, deep irrigation (holds water well)\n");
+                printf("  - Optimal: 25-30mm every 5-7 days\n");
+                printf("  - Critical: Below 18%% (wilting point)\n");
+                printf("  - Warning: Risk of runoff and waterlogging\n");
+                break;
+            default:
+                printf("  - Unknown soil type, using default loam settings\n");
+                break;
+        }
+    } else {
+        printf("Not enough data for classification.\n");
+        printf("Current data count: %d (need at least %d)\n",
+               (int)SoilClassifier_HasEnoughData(), INFILTRATION_RATE_WINDOW * 2);
+        printf("Current classification defaults to: %s\n",
+               SoilClassifier_GetTypeString(result.type));
+        SoilClassifier_PrintResult(&result);
+    }
+}
+
 static void handle_user_input(char choice) {
     switch (choice) {
         case '1': {
@@ -425,6 +624,29 @@ static void handle_user_input(char choice) {
             break;
         case '9':
             test_spline_interpolation();
+            break;
+        case 'A':
+        case 'a':
+            test_soil_classifier();
+            break;
+        case 'B':
+        case 'b':
+            SoilClassifier_Init();
+            simulate_soil_type_data(SOIL_SAND, 30);
+            break;
+        case 'C':
+        case 'c':
+            SoilClassifier_Init();
+            simulate_soil_type_data(SOIL_LOAM, 30);
+            break;
+        case 'D':
+        case 'd':
+            SoilClassifier_Init();
+            simulate_soil_type_data(SOIL_CLAY, 30);
+            break;
+        case 'E':
+        case 'e':
+            show_current_soil_classification();
             break;
         case '0':
             running = 0;
