@@ -31,30 +31,40 @@ typedef struct {
     uint16_t crc;
 } LoRaPacket;
 
-#define MAX_CALIBRATION_SAMPLES 20
+#define CALIBRATION_HISTORY_SIZE 20
 
 typedef struct {
-    float raw_moisture[MAX_CALIBRATION_SAMPLES];
-    float temperature[MAX_CALIBRATION_SAMPLES];
-    float reference_moisture[MAX_CALIBRATION_SAMPLES];
-    uint8_t sample_count;
-    
     float slope;
     float intercept;
     float temp_coefficient;
     float last_temp;
-    float avg_temp_constant;
-    uint8_t is_temp_stable;
+    
+    float raw_history[CALIBRATION_HISTORY_SIZE];
+    float temp_history[CALIBRATION_HISTORY_SIZE];
+    float ref_history[CALIBRATION_HISTORY_SIZE];
+    uint8_t history_index;
+    uint8_t history_count;
+    
+    uint8_t sample_count;
+    float temp_sum;
+    float reading_sum[SENSOR_COUNT];
+    
+    float long_term_mean_temp;
+    float long_term_mean_reading;
+    uint8_t long_term_sample_count;
 } CalibrationParams;
 
 typedef struct {
     float x;
     float P;
     float Q;
-    float R;
+    float R_base;
+    float R_current;
     float residual_threshold;
     float outlier_weight;
     uint8_t outlier_count;
+    float residual_history[10];
+    uint8_t residual_index;
 } KalmanFilter;
 
 typedef struct {
@@ -73,18 +83,25 @@ typedef struct {
     float d;
     float x_start;
     float x_end;
-    float M;
+    float h;
 } SplineCoefficient;
 
-#define MAX_SPLINE_NODES 16
+typedef enum {
+    SPLINE_NATURAL = 0,
+    SPLINE_CLAMPED = 1,
+    SPLINE_NOT_A_KNOT = 2
+} SplineBoundaryType;
 
 typedef struct {
-    float position[MAX_SPLINE_NODES];
-    float value[MAX_SPLINE_NODES];
-    float M[MAX_SPLINE_NODES];
-    SplineCoefficient coeffs[MAX_SPLINE_NODES - 1];
+    float x[NODE_COUNT];
+    float y[NODE_COUNT];
+    float h[NODE_COUNT];
+    float M[NODE_COUNT];
+    SplineCoefficient coeffs[NODE_COUNT - 1];
     uint8_t point_count;
-    uint8_t is_initialized;
+    SplineBoundaryType boundary_type;
+    float slope_start;
+    float slope_end;
 } CubicSpline;
 
 typedef enum {

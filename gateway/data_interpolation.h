@@ -50,9 +50,13 @@ void Interpolation_PrintHorizontalProfile(HorizontalWaterPotential* profile);
 float Interpolation_CalculateWaterPotential(float moisture, float temperature);
 
 void Spline_Init(CubicSpline* spline, float x[], float y[], uint8_t count);
+void Spline_InitWithBoundary(CubicSpline* spline, float x[], float y[], uint8_t count,
+                                SplineBoundaryType boundary_type, float slope_start, float slope_end);
 float Spline_Evaluate(CubicSpline* spline, float x);
 void Spline_GenerateCurve(CubicSpline* spline, SplineCurve* curve, float start_x, float end_x, uint8_t points);
 void Spline_PrintCurve(SplineCurve* curve, const char* label);
+float Spline_GetSecondDerivative(CubicSpline* spline, uint8_t index);
+float Spline_GetSlope(CubicSpline* spline, float x);
 
 void DroughtIndex_Init(void);
 DroughtLevel DroughtIndex_Calculate(float current_moisture, float avg_moisture, float std_dev);

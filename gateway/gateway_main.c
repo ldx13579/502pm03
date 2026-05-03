@@ -51,7 +51,8 @@ int main(void) {
         printf("6. Show calibration parameters\n");
         printf("7. Test dynamic temperature calibration\n");
         printf("8. Test Kalman filter residual detection\n");
-        printf("9. Exit\n");
+        printf("9. Test cubic spline interpolation (three-moment method)\n");
+        printf("0. Exit\n");
         printf("Enter choice: ");
         
         if (scanf(" %c", &choice) != 1) {
@@ -195,90 +196,179 @@ static void show_spline_curve(void) {
 }
 
 static void test_dynamic_calibration(void) {
-    printf("\n=== Testing Dynamic Temperature Calibration ===\n");
+    printf("\n=== Testing Dynamic Temperature Calibration (Enhanced) ===\n");
     
     TempComp_StartDynamicCalibration();
     
-    printf("Adding calibration samples at constant temperature (25°C)...\n");
+    printf("Adding calibration samples with varying temperatures to test slope/intercept update...\n");
     
-    for (uint8_t i = 0; i < TEMP_COMP_MIN_SAMPLES + 2; i++) {
-        float temp = 25.0f + (float)(rand() % 10) / 100.0f;
-        float moisture = 45.0f + (float)(rand() % 20) / 100.0f;
+    float temperatures[] = {22.0f, 23.0f, 24.0f, 25.0f, 26.0f, 27.0f, 28.0f};
+    float base_moisture = 45.0f;
+    
+    for (uint8_t i = 0; i < 7; i++) {
+        float temp = temperatures[i];
+        float temp_offset = (temp - 25.0f) * 0.001f * 100.0f;
+        float moisture = base_moisture + temp_offset + (float)(rand() % 20) / 100.0f;
         
-        uint8_t ready = TempComp_AddCalibrationSample(moisture, temp, DEPTH_10CM);
+        TempComp_AddToHistory(moisture, temp, moisture, DEPTH_10CM);
+        TempComp_AddCalibrationSample(moisture, temp, DEPTH_10CM);
         
-        printf("  Sample %d: Temp=%.2f°C, Moisture=%.2f%%, Ready=%s\n",
-               i + 1, temp, moisture, ready ? "Yes" : "No");
+        printf("  Sample %d: Temp=%.2f°C, Raw Moisture=%.2f%%\n",
+               i + 1, temp, moisture);
     }
     
-    uint8_t is_constant = TempComp_IsConstantTemperature(25.0f);
-    printf("\nTemperature stability check: %s\n", is_constant ? "Constant" : "Varying");
+    printf("\nHistory count: %d\n", TempComp_GetHistoryCount(DEPTH_10CM));
+    
+    CalibrationParams* params = TempComp_GetCalibrationParams(DEPTH_10CM);
+    printf("\nBefore update:\n");
+    printf("  Slope: %.4f\n", params->slope);
+    printf("  Intercept: %.4f\n", params->intercept);
+    printf("  Temperature Coefficient: %.6f\n", params->temp_coefficient);
+    
+    printf("\nSimulating constant temperature period...\n");
+    for (uint8_t i = 0; i < 10; i++) {
+        float temp = 25.0f + (float)(rand() % 5) / 100.0f;
+        float moisture = 45.0f + (float)(rand() % 10) / 100.0f;
+        TempComp_AddToHistory(moisture, temp, moisture, DEPTH_10CM);
+    }
     
     TempComp_UpdateCoefficients(DEPTH_10CM);
     
-    CalibrationParams* params = TempComp_GetCalibrationParams(DEPTH_10CM);
-    if (params != NULL) {
-        printf("\nUpdated Calibration Parameters (10cm sensor):\n");
-        printf("  Slope: %.4f\n", params->slope);
-        printf("  Intercept: %.4f\n", params->intercept);
-        printf("  Temperature Coefficient: %.6f\n", params->temp_coefficient);
-        printf("  Sample Count: %d\n", params->sample_count);
-    }
+    printf("\nAfter update:\n");
+    printf("  Slope: %.4f\n", params->slope);
+    printf("  Intercept: %.4f\n", params->intercept);
+    printf("  Temperature Coefficient: %.6f\n", params->temp_coefficient);
+    
+    printf("\nLong-term means:\n");
+    printf("  Mean Temp: %.2f°C\n", TempComp_GetLongTermMeanTemp(DEPTH_10CM));
+    printf("  Mean Reading: %.2f%%\n", TempComp_GetLongTermMeanReading(DEPTH_10CM));
+    
+    TempComp_UpdateAllFromLongTermMean();
     
     TempComp_StopDynamicCalibration();
     TempComp_ResetSamples(DEPTH_10CM);
+    TempComp_ResetHistory(DEPTH_10CM);
     printf("\nDynamic calibration test completed.\n");
 }
 
 static void test_kalman_residual(void) {
-    printf("\n=== Testing Kalman Filter with Dynamic Observation Noise ===\n");
-    printf("=== Adaptive R based on Residual/Threshold Ratio ===\n\n");
+    printf("\n=== Testing Kalman Filter with Dynamic R (Enhanced) ===\n");
     
     KalmanFilter test_filter;
     Kalman_Init(&test_filter, 50.0f, 0.01f, 0.1f);
     Kalman_SetResidualThreshold(&test_filter, KALMAN_RESIDUAL_THRESHOLD);
     
     printf("Initial estimate: %.2f\n", Kalman_GetEstimate(&test_filter));
-    printf("Base R (measurement noise): %.4f\n", KALMAN_MEASUREMENT_NOISE);
+    printf("Base R: %.3f\n", Kalman_GetBaseR(&test_filter));
     printf("Residual threshold: %.1f\n", KALMAN_RESIDUAL_THRESHOLD);
-    printf("Adaptive scale: %.1f\n", 2.0f);
-    printf("Max R multiplier: %.1f\n\n", 100.0f);
+    printf("\n");
     
-    printf("Formula: R_effective = R_base * (1 + (ratio - 1) * scale) when ratio > 1\n");
-    printf("Where: ratio = |residual| / threshold\n\n");
+    float test_values[] = {
+        50.5f, 49.8f, 50.2f, 49.5f, 50.1f,
+        60.0f, 55.0f, 52.0f,
+        48.0f, 49.0f, 50.0f,
+        30.0f, 45.0f, 48.0f
+    };
     
-    float test_values[] = {50.2f, 50.5f, 49.8f, 52.0f, 56.0f, 45.0f, 65.0f, 51.0f, 50.5f};
-    uint8_t test_count = 9;
+    printf("Processing values with dynamic R calculation:\n");
+    printf("  Input   |  Output   | Residual |  R_base  | R_current |  Outlier\n");
+    printf("----------|-----------|----------|----------|-----------|----------\n");
     
-    printf("----------------------------------------------------------------\n");
-    printf("Input   | Output  | Residual | Ratio | R_base  | R_eff   | Outlier\n");
-    printf("----------------------------------------------------------------\n");
-    
-    for (uint8_t i = 0; i < test_count; i++) {
+    for (uint8_t i = 0; i < 14; i++) {
         float result = Kalman_Update(&test_filter, test_values[i]);
         float residual = Kalman_GetLastResidual(&test_filter);
-        float ratio = Kalman_GetResidualRatio(&test_filter);
-        float R_base = Kalman_GetBaseR(&test_filter);
-        float R_eff = Kalman_GetEffectiveR(&test_filter);
         uint8_t was_outlier = Kalman_WasLastOutlier(&test_filter);
+        float R_base = Kalman_GetBaseR(&test_filter);
+        float R_current = Kalman_GetCurrentR(&test_filter);
         
-        printf("%6.2f  | %6.2f  | %8.2f  | %5.2f | %7.4f | %7.4f | %s\n",
-               test_values[i], result, residual, ratio, R_base, R_eff, 
+        printf("  %6.2f |  %7.2f | %8.2f | %8.3f | %9.3f |  %s\n",
+               test_values[i], result, residual, R_base, R_current, 
                was_outlier ? "Yes" : "No");
     }
     
-    printf("----------------------------------------------------------------\n");
-    
-    printf("\nAnalysis:\n");
-    printf("- When ratio <= 1: R_effective = R_base (normal operation)\n");
-    printf("- When ratio > 1:  R_effective increases with residual magnitude\n");
-    printf("- Larger residuals → larger R_effective → smaller Kalman gain K\n");
-    printf("- This means outliers have less impact on the estimate\n");
-    
     printf("\nFinal estimate: %.2f\n", Kalman_GetEstimate(&test_filter));
+    printf("Final covariance P: %.4f\n", Kalman_GetCovarianceP(&test_filter));
     printf("Total outliers detected: %d\n", Kalman_GetOutlierCount(&test_filter));
     
-    printf("\nAdaptive Kalman filter test completed.\n");
+    printf("\nAdaptive R behavior explanation:\n");
+    printf("  - When residual ≤ 0.5×threshold: R = R_base (normal)\n");
+    printf("  - When 0.5×threshold < residual ≤ threshold: R increases with sigmoid\n");
+    printf("  - When residual > threshold: R scales with ratio (up to 10×R_base)\n");
+    printf("  - Gain is also reduced dynamically based on residual ratio\n");
+    
+    printf("\nKalman filter dynamic R test completed.\n");
+}
+
+static void test_spline_interpolation(void) {
+    printf("\n=== Testing Cubic Spline Interpolation (Three-Moment Method) ===\n");
+    
+    CubicSpline spline;
+    
+    float x[] = {0.0f, 10.0f, 20.0f, 30.0f, 40.0f};
+    float y[] = {10.0f, 15.0f, 12.0f, 18.0f, 14.0f};
+    uint8_t n = 5;
+    
+    printf("Test data points:\n");
+    printf("  X: ");
+    for (uint8_t i = 0; i < n; i++) printf("%.1f ", x[i]);
+    printf("\n  Y: ");
+    for (uint8_t i = 0; i < n; i++) printf("%.1f ", y[i]);
+    printf("\n\n");
+    
+    printf("1. Testing Natural Spline (M0 = Mn = 0):\n");
+    Spline_InitWithBoundary(&spline, x, y, n, SPLINE_NATURAL, 0.0f, 0.0f);
+    
+    printf("   Second derivatives (M values):\n");
+    for (uint8_t i = 0; i < n; i++) {
+        printf("   M[%d] = %.4f\n", i, spline.M[i]);
+    }
+    
+    SplineCurve curve;
+    Spline_GenerateCurve(&spline, &curve, 0.0f, 40.0f, 9);
+    
+    printf("\n   Interpolated points:\n");
+    printf("   X    | Y_interp\n");
+    printf("   -----|---------\n");
+    for (uint8_t i = 0; i < curve.count; i++) {
+        printf("   %5.1f | %7.3f\n", curve.x[i], curve.y[i]);
+    }
+    
+    printf("\n2. Testing Clamped Spline (specified slopes at ends):\n");
+    float slope_start = 0.5f;
+    float slope_end = -0.3f;
+    Spline_InitWithBoundary(&spline, x, y, n, SPLINE_CLAMPED, slope_start, slope_end);
+    
+    printf("   Boundary slopes: start=%.2f, end=%.2f\n", slope_start, slope_end);
+    printf("   Second derivatives (M values):\n");
+    for (uint8_t i = 0; i < n; i++) {
+        printf("   M[%d] = %.4f\n", i, spline.M[i]);
+    }
+    
+    Spline_GenerateCurve(&spline, &curve, 0.0f, 40.0f, 9);
+    printf("\n   Interpolated points (clamped):\n");
+    printf("   X    | Y_interp\n");
+    printf("   -----|---------\n");
+    for (uint8_t i = 0; i < curve.count; i++) {
+        printf("   %5.1f | %7.3f\n", curve.x[i], curve.y[i]);
+    }
+    
+    printf("\n3. Testing Not-a-Knot Spline:\n");
+    Spline_InitWithBoundary(&spline, x, y, n, SPLINE_NOT_A_KNOT, 0.0f, 0.0f);
+    
+    printf("   Second derivatives (M values):\n");
+    for (uint8_t i = 0; i < n; i++) {
+        printf("   M[%d] = %.4f\n", i, spline.M[i]);
+    }
+    
+    Spline_GenerateCurve(&spline, &curve, 0.0f, 40.0f, 9);
+    printf("\n   Interpolated points (not-a-knot):\n");
+    printf("   X    | Y_interp\n");
+    printf("   -----|---------\n");
+    for (uint8_t i = 0; i < curve.count; i++) {
+        printf("   %5.1f | %7.3f\n", curve.x[i], curve.y[i]);
+    }
+    
+    printf("\nSpline interpolation test completed.\n");
 }
 
 static void handle_user_input(char choice) {
@@ -334,6 +424,9 @@ static void handle_user_input(char choice) {
             test_kalman_residual();
             break;
         case '9':
+            test_spline_interpolation();
+            break;
+        case '0':
             running = 0;
             break;
         default:

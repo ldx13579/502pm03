@@ -198,23 +198,27 @@ float Interpolation_CalculateWaterPotential(float moisture, float temperature) {
     return psi;
 }
 
-void Spline_Init(CubicSpline* spline, float x[], float y[], uint8_t count) {
-    if (spline == NULL || count < 2 || x == NULL || y == NULL || count > MAX_SPLINE_NODES) {
+void Spline_InitWithBoundary(CubicSpline* spline, float x[], float y[], uint8_t count,
+                                SplineBoundaryType boundary_type, float slope_start, float slope_end) {
+    if (spline == NULL || count < 2 || x == NULL || y == NULL) {
         return;
     }
     
     memset(spline, 0, sizeof(CubicSpline));
     spline->point_count = count;
-    spline->is_initialized = 1;
+    spline->boundary_type = boundary_type;
+    spline->slope_start = slope_start;
+    spline->slope_end = slope_end;
     
     for (uint8_t i = 0; i < count; i++) {
-        spline->position[i] = x[i];
-        spline->value[i] = y[i];
+        spline->x[i] = x[i];
+        spline->y[i] = y[i];
     }
     
     if (count == 2) {
         spline->coeffs[0].x_start = x[0];
         spline->coeffs[0].x_end = x[1];
+        spline->coeffs[0].h = x[1] - x[0];
         spline->coeffs[0].a = 0.0f;
         spline->coeffs[0].b = 0.0f;
         spline->coeffs[0].c = (y[1] - y[0]) / (x[1] - x[0]);
@@ -225,75 +229,189 @@ void Spline_Init(CubicSpline* spline, float x[], float y[], uint8_t count) {
     }
     
     uint8_t n = count - 1;
-    float h[MAX_SPLINE_NODES];
-    float lambda[MAX_SPLINE_NODES];
-    float mu_[MAX_SPLINE_NODES];
-    float d_[MAX_SPLINE_NODES];
-    float M_[MAX_SPLINE_NODES];
-    float beta[MAX_SPLINE_NODES];
     
     for (uint8_t i = 0; i < n; i++) {
-        h[i] = x[i + 1] - x[i];
+        spline->h[i] = x[i + 1] - x[i];
     }
+    
+    float lambda[NODE_COUNT];
+    float mu_coeff[NODE_COUNT];
+    float d_coeff[NODE_COUNT];
     
     for (uint8_t i = 1; i < n; i++) {
-        lambda[i] = h[i] / (h[i - 1] + h[i]);
-        mu_[i] = 1.0f - lambda[i];
-        float dy1 = (y[i] - y[i - 1]) / h[i - 1];
-        float dy2 = (y[i + 1] - y[i]) / h[i];
-        d_[i] = 6.0f * (dy2 - dy1) / (h[i - 1] + h[i]);
+        float h_i = spline->h[i];
+        float h_im1 = spline->h[i - 1];
+        float h_sum = h_im1 + h_i;
+        
+        if (fabs(h_sum) < 0.0001f) h_sum = 0.0001f;
+        
+        lambda[i] = h_i / h_sum;
+        mu_coeff[i] = h_im1 / h_sum;
+        
+        float diff1 = (y[i + 1] - y[i]) / h_i;
+        float diff2 = (y[i] - y[i - 1]) / h_im1;
+        d_coeff[i] = 6.0f * (diff1 - diff2) / h_sum;
     }
     
-    spline->M[0] = 0.0f;
-    spline->M[n] = 0.0f;
+    float A[NODE_COUNT][NODE_COUNT] = {0};
+    float B[NODE_COUNT] = {0};
     
-    if (n >= 2) {
-        beta[1] = 2.0f;
-        M_[1] = d_[1] / beta[1];
+    for (uint8_t i = 1; i < n; i++) {
+        A[i][i - 1] = mu_coeff[i];
+        A[i][i] = 2.0f;
+        A[i][i + 1] = lambda[i];
+        B[i] = d_coeff[i];
+    }
+    
+    switch (boundary_type) {
+        case SPLINE_NATURAL:
+            A[0][0] = 1.0f;
+            A[n][n] = 1.0f;
+            B[0] = 0.0f;
+            B[n] = 0.0f;
+            break;
+            
+        case SPLINE_CLAMPED:
+            A[0][0] = 2.0f;
+            A[0][1] = 1.0f;
+            B[0] = 6.0f * ((y[1] - y[0]) / spline->h[0] - slope_start) / spline->h[0];
+            
+            A[n][n - 1] = 1.0f;
+            A[n][n] = 2.0f;
+            B[n] = 6.0f * (slope_end - (y[n] - y[n - 1]) / spline->h[n - 1]) / spline->h[n - 1];
+            break;
+            
+        case SPLINE_NOT_A_KNOT:
+            float h0 = spline->h[0];
+            float h1 = spline->h[1];
+            float hn_1 = spline->h[n - 1];
+            float hn_2 = spline->h[n - 2];
+            
+            A[0][0] = h1;
+            A[0][1] = -(h0 + h1);
+            A[0][2] = h0;
+            B[0] = 0.0f;
+            
+            A[n][n - 2] = hn_1;
+            A[n][n - 1] = -(hn_2 + hn_1);
+            A[n][n] = hn_2;
+            B[n] = 0.0f;
+            
+            A[1][0] = 0.0f;
+            A[n - 1][n] = 0.0f;
+            break;
+    }
+    
+    for (uint8_t k = 0; k <= n; k++) {
+        float max_val = fabs(A[k][k]);
+        uint8_t max_row = k;
         
-        for (uint8_t i = 2; i < n; i++) {
-            beta[i] = 2.0f - mu_[i] * lambda[i - 1] / beta[i - 1];
-            M_[i] = (d_[i] - mu_[i] * M_[i - 1]) / beta[i];
+        for (uint8_t i = k + 1; i <= n; i++) {
+            if (fabs(A[i][k]) > max_val) {
+                max_val = fabs(A[i][k]);
+                max_row = i;
+            }
         }
         
-        for (int8_t i = n - 1; i >= 1; i--) {
-            spline->M[i] = M_[i] - lambda[i] * spline->M[i + 1];
+        if (max_row != k) {
+            for (uint8_t j = k; j <= n; j++) {
+                float temp = A[k][j];
+                A[k][j] = A[max_row][j];
+                A[max_row][j] = temp;
+            }
+            float temp_b = B[k];
+            B[k] = B[max_row];
+            B[max_row] = temp_b;
         }
+        
+        float pivot = A[k][k];
+        if (fabs(pivot) < 0.0001f) pivot = 0.0001f;
+        
+        for (uint8_t j = k; j <= n; j++) {
+            A[k][j] /= pivot;
+        }
+        B[k] /= pivot;
+        
+        for (uint8_t i = 0; i <= n; i++) {
+            if (i != k && fabs(A[i][k]) > 0.00001f) {
+                float factor = A[i][k];
+                for (uint8_t j = k; j <= n; j++) {
+                    A[i][j] -= factor * A[k][j];
+                }
+                B[i] -= factor * B[k];
+            }
+        }
+    }
+    
+    for (uint8_t i = 0; i <= n; i++) {
+        spline->M[i] = B[i];
     }
     
     for (uint8_t i = 0; i < n; i++) {
+        float h_i = spline->h[i];
+        if (fabs(h_i) < 0.0001f) h_i = 0.0001f;
+        
         spline->coeffs[i].x_start = x[i];
         spline->coeffs[i].x_end = x[i + 1];
+        spline->coeffs[i].h = h_i;
+        
+        spline->coeffs[i].a = (spline->M[i + 1] - spline->M[i]) / (6.0f * h_i);
+        spline->coeffs[i].b = spline->M[i] / 2.0f;
+        spline->coeffs[i].c = (y[i + 1] - y[i]) / h_i - (spline->M[i + 1] + 2.0f * spline->M[i]) * h_i / 6.0f;
         spline->coeffs[i].d = y[i];
-        spline->coeffs[i].c = spline->M[i] / 2.0f;
-        
-        if (h[i] < 0.0001f) h[i] = 0.0001f;
-        
-        spline->coeffs[i].a = (spline->M[i + 1] - spline->M[i]) / (6.0f * h[i]);
-        spline->coeffs[i].b = (y[i + 1] - y[i]) / h[i] 
-                               - h[i] * (2.0f * spline->M[i] + spline->M[i + 1]) / 6.0f;
-        spline->coeffs[i].M = spline->M[i];
     }
 }
 
+void Spline_Init(CubicSpline* spline, float x[], float y[], uint8_t count) {
+    Spline_InitWithBoundary(spline, x, y, count, SPLINE_NATURAL, 0.0f, 0.0f);
+}
+
 float Spline_Evaluate(CubicSpline* spline, float x) {
-    if (spline == NULL || spline->point_count < 2 || !spline->is_initialized) {
+    if (spline == NULL || spline->point_count < 2) {
         return 0.0f;
     }
     
     uint8_t n = spline->point_count - 1;
     
-    if (x <= spline->position[0]) {
-        return spline->value[0];
+    if (x <= spline->x[0]) {
+        float h = spline->h[0];
+        if (fabs(h) < 0.0001f) h = 0.0001f;
+        
+        float dx = x - spline->x[0];
+        float M0 = spline->M[0];
+        float M1 = spline->M[1];
+        float y0 = spline->y[0];
+        float y1 = spline->y[1];
+        
+        float a = (M1 - M0) / (6.0f * h);
+        float b = M0 / 2.0f;
+        float c = (y1 - y0) / h - (M1 + 2.0f * M0) * h / 6.0f;
+        float d = y0;
+        
+        return d + c * dx + b * dx * dx + a * dx * dx * dx;
     }
     
-    if (x >= spline->position[n]) {
-        return spline->value[n];
+    if (x >= spline->x[n]) {
+        float h = spline->h[n - 1];
+        if (fabs(h) < 0.0001f) h = 0.0001f;
+        
+        float dx = x - spline->x[n - 1];
+        float M0 = spline->M[n - 1];
+        float M1 = spline->M[n];
+        float y0 = spline->y[n - 1];
+        float y1 = spline->y[n];
+        
+        float a = (M1 - M0) / (6.0f * h);
+        float b = M0 / 2.0f;
+        float c = (y1 - y0) / h - (M1 + 2.0f * M0) * h / 6.0f;
+        float d = y0;
+        
+        return d + c * dx + b * dx * dx + a * dx * dx * dx;
     }
     
     uint8_t i = 0;
     for (i = 0; i < n; i++) {
-        if (x >= spline->coeffs[i].x_start && x <= spline->coeffs[i].x_end) {
+        if (x >= spline->x[i] && x <= spline->x[i + 1]) {
             break;
         }
     }
@@ -304,8 +422,8 @@ float Spline_Evaluate(CubicSpline* spline, float x) {
     float dx2 = dx * dx;
     float dx3 = dx2 * dx;
     
-    return spline->coeffs[i].d + spline->coeffs[i].b * dx + 
-           spline->coeffs[i].c * dx2 + spline->coeffs[i].a * dx3;
+    return spline->coeffs[i].d + spline->coeffs[i].c * dx + 
+           spline->coeffs[i].b * dx2 + spline->coeffs[i].a * dx3;
 }
 
 void Spline_GenerateCurve(CubicSpline* spline, SplineCurve* curve, float start_x, float end_x, uint8_t points) {
