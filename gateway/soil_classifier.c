@@ -3,91 +3,134 @@
 #include <math.h>
 #include <stdio.h>
 
-static SoilTextureHistory soil_history;
-static SoilClassificationResult current_classification;
+static NodeSoilClassifier node_classifiers[NODE_COUNT];
 
 void SoilClassifier_Init(void) {
-    memset(&soil_history, 0, sizeof(SoilTextureHistory));
-    memset(&current_classification, 0, sizeof(SoilClassificationResult));
+    memset(node_classifiers, 0, sizeof(node_classifiers));
     
-    current_classification.type = SOIL_LOAM;
-    current_classification.confidence = 0.0f;
-    current_classification.stable_count = 0;
-    
-    current_classification.wilting_point = LOAM_WILTING_POINT;
-    current_classification.field_capacity = LOAM_FIELD_CAPACITY;
-    current_classification.saturation = LOAM_SATURATION;
+    for (uint8_t i = 0; i < NODE_COUNT; i++) {
+        SoilClassifier_InitForNode(i + 1);
+    }
 }
 
-void SoilClassifier_AddData(float m10, float m30, float m50, uint32_t timestamp) {
-    uint8_t idx = soil_history.history_index;
+void SoilClassifier_InitForNode(uint8_t node_id) {
+    if (node_id < 1 || node_id > NODE_COUNT) return;
     
-    soil_history.moisture_10cm[idx] = m10;
-    soil_history.moisture_30cm[idx] = m30;
-    soil_history.moisture_50cm[idx] = m50;
-    soil_history.timestamp[idx] = timestamp;
+    uint8_t idx = node_id - 1;
+    memset(&node_classifiers[idx], 0, sizeof(NodeSoilClassifier));
     
-    soil_history.history_index = (soil_history.history_index + 1) % SOIL_CLASSIFICATION_HISTORY;
+    node_classifiers[idx].node_id = node_id;
+    node_classifiers[idx].is_initialized = 1;
     
-    if (soil_history.history_count < SOIL_CLASSIFICATION_HISTORY) {
-        soil_history.history_count++;
+    node_classifiers[idx].result.type = SOIL_LOAM;
+    node_classifiers[idx].result.confidence = 0.0f;
+    node_classifiers[idx].result.stable_count = 0;
+    
+    node_classifiers[idx].result.wilting_point = LOAM_WILTING_POINT;
+    node_classifiers[idx].result.field_capacity = LOAM_FIELD_CAPACITY;
+    node_classifiers[idx].result.saturation = LOAM_SATURATION;
+    
+    node_classifiers[idx].result.weighted_wilting_point = LOAM_WILTING_POINT;
+    node_classifiers[idx].result.weighted_field_capacity = LOAM_FIELD_CAPACITY;
+    node_classifiers[idx].result.weighted_saturation = LOAM_SATURATION;
+    
+    node_classifiers[idx].result.confidence_index = 0;
+    node_classifiers[idx].result.total_confidence = 0.0f;
+    memset(node_classifiers[idx].result.confidence_history, 0, sizeof(node_classifiers[idx].result.confidence_history));
+}
+
+uint8_t SoilClassifier_HasEnoughData(uint8_t node_id) {
+    if (node_id < 1 || node_id > NODE_COUNT) return 0;
+    
+    uint8_t idx = node_id - 1;
+    return (node_classifiers[idx].history.history_count >= INFILTRATION_RATE_WINDOW * 2);
+}
+
+void SoilClassifier_AddData(uint8_t node_id, float m10, float m30, float m50, uint32_t timestamp) {
+    if (node_id < 1 || node_id > NODE_COUNT) return;
+    
+    uint8_t idx = node_id - 1;
+    
+    if (!node_classifiers[idx].is_initialized) {
+        SoilClassifier_InitForNode(node_id);
     }
     
-    if (SoilClassifier_HasEnoughData()) {
+    SoilTextureHistory* history = &node_classifiers[idx].history;
+    SoilClassificationResult* result = &node_classifiers[idx].result;
+    
+    uint8_t hist_idx = history->history_index;
+    
+    history->moisture_10cm[hist_idx] = m10;
+    history->moisture_30cm[hist_idx] = m30;
+    history->moisture_50cm[hist_idx] = m50;
+    history->timestamp[hist_idx] = timestamp;
+    
+    history->history_index = (history->history_index + 1) % SOIL_CLASSIFICATION_HISTORY;
+    
+    if (history->history_count < SOIL_CLASSIFICATION_HISTORY) {
+        history->history_count++;
+    }
+    
+    if (SoilClassifier_HasEnoughData(node_id)) {
         SoilTextureFeatures features;
-        SoilClassifier_ExtractFeatures(&features);
+        SoilClassifier_ExtractFeatures(node_id, &features);
         
         TextureScores scores = SoilClassifier_CalculateScores(&features);
         
         float confidence;
         SoilType new_type = SoilClassifier_Classify(&scores, &confidence);
         
-        if (new_type == current_classification.type) {
-            current_classification.stable_count++;
+        if (new_type == result->type) {
+            result->stable_count++;
         } else {
-            current_classification.stable_count = 1;
+            result->stable_count = 1;
         }
         
-        if (current_classification.stable_count >= 3) {
-            current_classification.type = new_type;
-            current_classification.confidence = confidence;
-            SoilClassifier_UpdateThresholds(new_type);
+        if (confidence >= CLASSIFIER_MIN_CONFIDENCE_FOR_UPDATE) {
+            SoilClassifier_UpdateWeightedThresholds(node_id, new_type, confidence);
+        }
+        
+        if (result->stable_count >= 3) {
+            result->type = new_type;
+            result->confidence = confidence;
+            SoilClassifier_UpdateThresholds(node_id, new_type, confidence);
         }
     }
 }
 
-uint8_t SoilClassifier_HasEnoughData(void) {
-    return (soil_history.history_count >= INFILTRATION_RATE_WINDOW * 2);
-}
-
-void SoilClassifier_ExtractFeatures(SoilTextureFeatures* features) {
+void SoilClassifier_ExtractFeatures(uint8_t node_id, SoilTextureFeatures* features) {
     if (features == NULL) return;
+    if (node_id < 1 || node_id > NODE_COUNT) return;
+    
+    uint8_t idx = node_id - 1;
+    SoilTextureHistory* history = &node_classifiers[idx].history;
+    
     memset(features, 0, sizeof(SoilTextureFeatures));
     
-    uint8_t count = soil_history.history_count;
+    uint8_t count = history->history_count;
     if (count > SOIL_CLASSIFICATION_HISTORY) count = SOIL_CLASSIFICATION_HISTORY;
     if (count < INFILTRATION_RATE_WINDOW) return;
     
     uint8_t start_idx;
-    if (soil_history.history_index >= count) {
-        start_idx = soil_history.history_index - count;
+    if (history->history_index >= count) {
+        start_idx = history->history_index - count;
     } else {
-        start_idx = SOIL_CLASSIFICATION_HISTORY - (count - soil_history.history_index);
+        start_idx = SOIL_CLASSIFICATION_HISTORY - (count - history->history_index);
     }
     
     float sum_10 = 0.0f, sum_30 = 0.0f, sum_50 = 0.0f;
     float max_m = 0.0f, min_m = 100.0f;
     
     for (uint8_t i = 0; i < count; i++) {
-        uint8_t idx = (start_idx + i) % SOIL_CLASSIFICATION_HISTORY;
+        uint8_t hist_idx = (start_idx + i) % SOIL_CLASSIFICATION_HISTORY;
         
-        sum_10 += soil_history.moisture_10cm[idx];
-        sum_30 += soil_history.moisture_30cm[idx];
-        sum_50 += soil_history.moisture_50cm[idx];
+        sum_10 += history->moisture_10cm[hist_idx];
+        sum_30 += history->moisture_30cm[hist_idx];
+        sum_50 += history->moisture_50cm[hist_idx];
         
-        float avg = (soil_history.moisture_10cm[idx] + 
-                     soil_history.moisture_30cm[idx] + 
-                     soil_history.moisture_50cm[idx]) / 3.0f;
+        float avg = (history->moisture_10cm[hist_idx] + 
+                     history->moisture_30cm[hist_idx] + 
+                     history->moisture_50cm[hist_idx]) / 3.0f;
         if (avg > max_m) max_m = avg;
         if (avg < min_m) min_m = avg;
     }
@@ -107,19 +150,19 @@ void SoilClassifier_ExtractFeatures(SoilTextureFeatures* features) {
     uint32_t interval_ms = 30 * 60 * 1000;
     
     features->infiltration_rate = SoilClassifier_CalculateInfiltrationRate(
-        soil_history.moisture_10cm, soil_history.moisture_30cm, window, interval_ms);
+        history->moisture_10cm, history->moisture_30cm, window, interval_ms);
     
     features->drainage_rate = SoilClassifier_CalculateDrainageRate(
-        soil_history.moisture_10cm, count, interval_ms);
+        history->moisture_10cm, count, interval_ms);
     
     float all_moisture[SOIL_CLASSIFICATION_HISTORY * 3];
     uint8_t all_count = 0;
     
     for (uint8_t i = 0; i < count; i++) {
-        uint8_t idx = (start_idx + i) % SOIL_CLASSIFICATION_HISTORY;
-        all_moisture[all_count++] = soil_history.moisture_10cm[idx];
-        all_moisture[all_count++] = soil_history.moisture_30cm[idx];
-        all_moisture[all_count++] = soil_history.moisture_50cm[idx];
+        uint8_t hist_idx = (start_idx + i) % SOIL_CLASSIFICATION_HISTORY;
+        all_moisture[all_count++] = history->moisture_10cm[hist_idx];
+        all_moisture[all_count++] = history->moisture_30cm[hist_idx];
+        all_moisture[all_count++] = history->moisture_50cm[hist_idx];
     }
     
     features->moisture_variance = SoilClassifier_CalculateVariance(all_moisture, all_count);
@@ -128,6 +171,51 @@ void SoilClassifier_ExtractFeatures(SoilTextureFeatures* features) {
                        features->avg_moisture_30cm + 
                        features->avg_moisture_50cm;
     features->water_holding_capacity = total_water / 3.0f;
+}
+
+void SoilClassifier_UpdateWeightedThresholds(uint8_t node_id, SoilType new_type, float confidence) {
+    if (node_id < 1 || node_id > NODE_COUNT) return;
+    
+    uint8_t idx = node_id - 1;
+    SoilClassificationResult* result = &node_classifiers[idx].result;
+    
+    float target_wp = SoilClassifier_GetWiltingPoint(new_type);
+    float target_fc = SoilClassifier_GetFieldCapacity(new_type);
+    float target_sat = SoilClassifier_GetSaturation(new_type);
+    
+    float weight = confidence * CLASSIFIER_CONFIDENCE_WEIGHT_ALPHA;
+    float old_weight = 1.0f - weight;
+    
+    result->weighted_wilting_point = 
+        result->weighted_wilting_point * old_weight + target_wp * weight;
+    result->weighted_field_capacity = 
+        result->weighted_field_capacity * old_weight + target_fc * weight;
+    result->weighted_saturation = 
+        result->weighted_saturation * old_weight + target_sat * weight;
+    
+    result->confidence_history[result->confidence_index] = confidence;
+    result->confidence_index = (result->confidence_index + 1) % 10;
+    
+    float total_conf = 0.0f;
+    for (uint8_t i = 0; i < 10; i++) {
+        total_conf += result->confidence_history[i];
+    }
+    result->total_confidence = total_conf;
+}
+
+float SoilClassifier_GetWeightedWiltingPoint(uint8_t node_id) {
+    if (node_id < 1 || node_id > NODE_COUNT) return LOAM_WILTING_POINT;
+    return node_classifiers[node_id - 1].result.weighted_wilting_point;
+}
+
+float SoilClassifier_GetWeightedFieldCapacity(uint8_t node_id) {
+    if (node_id < 1 || node_id > NODE_COUNT) return LOAM_FIELD_CAPACITY;
+    return node_classifiers[node_id - 1].result.weighted_field_capacity;
+}
+
+float SoilClassifier_GetWeightedSaturation(uint8_t node_id) {
+    if (node_id < 1 || node_id > NODE_COUNT) return LOAM_SATURATION;
+    return node_classifiers[node_id - 1].result.weighted_saturation;
 }
 
 float SoilClassifier_CalculateInfiltrationRate(float* m10, float* m30, uint8_t count, uint32_t interval_ms) {
@@ -317,31 +405,45 @@ SoilType SoilClassifier_RuleBasedClassify(SoilTextureFeatures* features) {
     }
 }
 
-SoilClassificationResult SoilClassifier_GetClassification(void) {
-    return current_classification;
+SoilClassificationResult SoilClassifier_GetClassification(uint8_t node_id) {
+    if (node_id < 1 || node_id > NODE_COUNT) {
+        SoilClassificationResult empty;
+        memset(&empty, 0, sizeof(empty));
+        empty.type = SOIL_LOAM;
+        empty.wilting_point = LOAM_WILTING_POINT;
+        empty.field_capacity = LOAM_FIELD_CAPACITY;
+        empty.saturation = LOAM_SATURATION;
+        return empty;
+    }
+    
+    return node_classifiers[node_id - 1].result;
 }
 
-void SoilClassifier_UpdateThresholds(SoilType type) {
+void SoilClassifier_UpdateThresholds(uint8_t node_id, SoilType type, float confidence) {
+    if (node_id < 1 || node_id > NODE_COUNT) return;
+    
+    SoilClassificationResult* result = &node_classifiers[node_id - 1].result;
+    
     switch (type) {
         case SOIL_SAND:
-            current_classification.wilting_point = SAND_WILTING_POINT;
-            current_classification.field_capacity = SAND_FIELD_CAPACITY;
-            current_classification.saturation = SAND_SATURATION;
+            result->wilting_point = SAND_WILTING_POINT;
+            result->field_capacity = SAND_FIELD_CAPACITY;
+            result->saturation = SAND_SATURATION;
             break;
         case SOIL_LOAM:
-            current_classification.wilting_point = LOAM_WILTING_POINT;
-            current_classification.field_capacity = LOAM_FIELD_CAPACITY;
-            current_classification.saturation = LOAM_SATURATION;
+            result->wilting_point = LOAM_WILTING_POINT;
+            result->field_capacity = LOAM_FIELD_CAPACITY;
+            result->saturation = LOAM_SATURATION;
             break;
         case SOIL_CLAY:
-            current_classification.wilting_point = CLAY_WILTING_POINT;
-            current_classification.field_capacity = CLAY_FIELD_CAPACITY;
-            current_classification.saturation = CLAY_SATURATION;
+            result->wilting_point = CLAY_WILTING_POINT;
+            result->field_capacity = CLAY_FIELD_CAPACITY;
+            result->saturation = CLAY_SATURATION;
             break;
         default:
-            current_classification.wilting_point = LOAM_WILTING_POINT;
-            current_classification.field_capacity = LOAM_FIELD_CAPACITY;
-            current_classification.saturation = LOAM_SATURATION;
+            result->wilting_point = LOAM_WILTING_POINT;
+            result->field_capacity = LOAM_FIELD_CAPACITY;
+            result->saturation = LOAM_SATURATION;
             break;
     }
 }
@@ -422,11 +524,42 @@ void SoilClassifier_PrintResult(SoilClassificationResult* result) {
     printf("Soil Type: %s\n", SoilClassifier_GetTypeString(result->type));
     printf("Confidence: %.1f%%\n", result->confidence * 100);
     printf("Stable Count: %d\n", result->stable_count);
-    printf("\nAdjusted Thresholds:\n");
+    printf("\nFixed Thresholds (after 3 stable):\n");
     printf("  Wilting Point:  %.1f%%\n", result->wilting_point);
     printf("  Field Capacity: %.1f%%\n", result->field_capacity);
     printf("  Saturation:     %.1f%%\n", result->saturation);
     
-    printf("\nAvailable Water Range: %.1f%% - %.1f%%\n",
-           result->wilting_point, result->field_capacity);
+    printf("\nWeighted Thresholds (real-time):\n");
+    printf("  Wilting Point:  %.1f%%\n", result->weighted_wilting_point);
+    printf("  Field Capacity: %.1f%%\n", result->weighted_field_capacity);
+    printf("  Saturation:     %.1f%%\n", result->weighted_saturation);
+    
+    printf("\nAvailable Water Range (weighted): %.1f%% - %.1f%%\n",
+           result->weighted_wilting_point, result->weighted_field_capacity);
+}
+
+void SoilClassifier_PrintAllNodes(void) {
+    printf("\n========================================\n");
+    printf("    Soil Classification - All Nodes\n");
+    printf("========================================\n");
+    
+    for (uint8_t i = 0; i < NODE_COUNT; i++) {
+        uint8_t node_id = i + 1;
+        NodeSoilClassifier* cls = &node_classifiers[i];
+        
+        if (!cls->is_initialized) {
+            printf("\nNode %d: Not initialized\n", node_id);
+            continue;
+        }
+        
+        printf("\n--- Node %d ---\n", node_id);
+        printf("  Soil Type: %s\n", SoilClassifier_GetTypeString(cls->result.type));
+        printf("  Confidence: %.1f%%\n", cls->result.confidence * 100);
+        printf("  Data Points: %d\n", cls->history.history_count);
+        
+        printf("\n  Weighted Thresholds:\n");
+        printf("    WP:  %.1f%%\n", cls->result.weighted_wilting_point);
+        printf("    FC:  %.1f%%\n", cls->result.weighted_field_capacity);
+        printf("    Sat: %.1f%%\n", cls->result.weighted_saturation);
+    }
 }

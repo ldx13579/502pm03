@@ -11,10 +11,10 @@
 static void SystemClock_Config(void);
 static void GPIO_Config(void);
 static void delay_ms(uint32_t ms);
-static void EnterUltraLowPowerMode(uint32_t duration_ms);
 static void PrepareDataPacket(LoRaPacket* packet, float m10, float m30, float m50, float temp);
 static uint32_t GetTimestampMs(void);
 static void PrintSamplingStatus(void);
+static void EnterStopModeAfterSampling(void);
 
 static volatile uint32_t system_tick = 0;
 
@@ -52,10 +52,7 @@ void main(void) {
         LoRa_SendPacket(&packet);
         LoRa_EnterSleepMode();
         
-        uint32_t current_interval = AdaptiveSampling_GetCurrentInterval();
-        if (current_interval >= SAMPLING_INTERVAL_MAX) {
-            EnterUltraLowPowerMode(current_interval);
-        }
+        EnterStopModeAfterSampling();
     }
 }
 
@@ -96,6 +93,7 @@ static void PrintSamplingStatus(void) {
     uint32_t interval = AdaptiveSampling_GetCurrentInterval() / 60000;
     float change_rate = AdaptiveSampling_GetAvgChangeRate();
     uint8_t in_ulp = AdaptiveSampling_IsInUltraLowPower();
+    uint8_t outlier_count = AdaptiveSampling_GetOutlierCount();
     
     printf("Sampling Status: ");
     switch (rate) {
@@ -109,48 +107,47 @@ static void PrintSamplingStatus(void) {
             printf("RAPID (interval: %u min)", (unsigned int)interval);
             break;
     }
-    printf(", Avg Change Rate: %.3f %%/hour, ULP: %s\n",
-           change_rate, in_ulp ? "Active" : "Inactive");
+    printf(", Avg Change Rate: %.3f %%/hour, ULP: %s, Outliers: %u\n",
+           change_rate, in_ulp ? "Active" : "Inactive", (unsigned int)outlier_count);
 }
 
-static void EnterUltraLowPowerMode(uint32_t duration_ms) {
-    if (AdaptiveSampling_IsInUltraLowPower()) {
-        return;
+static void EnterStopModeAfterSampling(void) {
+    uint32_t current_interval = AdaptiveSampling_GetCurrentInterval();
+    
+    printf("Entering stop mode for %u seconds...\n", (unsigned int)(current_interval / 1000));
+    
+    AdaptiveSampling_PrepareForStopMode();
+    
+    SamplingRate rate = AdaptiveSampling_GetRate();
+    if (rate == SAMPLING_STABLE) {
+        CLK_SYSCLKDivConfig(CLK_SYSCLKDiv_8);
     }
     
-    ADC_EnterLowPower();
-    LoRa_EnterSleepMode();
+    uint32_t remaining_ms = current_interval;
+    uint32_t next_slot_ms = TDMA_SLOT_DURATION * TDMA_SLOT_COUNT;
     
-    CLK_PeripheralClockConfig(CLK_Peripheral_SPI1, DISABLE);
-    CLK_PeripheralClockConfig(CLK_Peripheral_ADC1, DISABLE);
-    CLK_PeripheralClockConfig(CLK_Peripheral_TIM2, DISABLE);
+    uint32_t sleep_duration = (remaining_ms < next_slot_ms) ? remaining_ms : next_slot_ms;
     
-    PWR_PVDCmd(DISABLE);
-    PWR_UltraLowPowerCmd(ENABLE);
-    PWR_FastWakeUpCmd(ENABLE);
+    uint32_t wakeup_tick = system_tick + sleep_duration;
     
-    CLK_SYSCLKDivConfig(CLK_SYSCLKDiv_8);
-    
-    uint32_t remaining_ms = duration_ms;
-    while (remaining_ms > 0 && !TDMA_IsMySlot()) {
-        uint32_t sleep_block = 1000;
-        if (remaining_ms < sleep_block) {
-            sleep_block = remaining_ms;
-        }
-        
+    while (system_tick < wakeup_tick && !TDMA_IsMySlot()) {
         wfi();
-        remaining_ms -= sleep_block;
-        system_tick += sleep_block;
+        system_tick++;
     }
     
-    CLK_SYSCLKDivConfig(CLK_SYSCLKDiv_1);
-    PWR_UltraLowPowerCmd(DISABLE);
-    PWR_PVDCmd(ENABLE);
+    if (AdaptiveSampling_IsInUltraLowPower()) {
+        AdaptiveSampling_ExitUltraLowPower();
+    } else {
+        CLK_SYSCLKDivConfig(CLK_SYSCLKDiv_1);
+        PWR_UltraLowPowerCmd(DISABLE);
+        PWR_PVDCmd(ENABLE);
+        
+        CLK_PeripheralClockConfig(CLK_Peripheral_SPI1, ENABLE);
+        CLK_PeripheralClockConfig(CLK_Peripheral_ADC1, ENABLE);
+        CLK_PeripheralClockConfig(CLK_Peripheral_GPIOA, ENABLE);
+    }
     
-    CLK_PeripheralClockConfig(CLK_Peripheral_TIM2, ENABLE);
-    CLK_PeripheralClockConfig(CLK_Peripheral_ADC1, ENABLE);
-    CLK_PeripheralClockConfig(CLK_Peripheral_SPI1, ENABLE);
-    CLK_PeripheralClockConfig(CLK_Peripheral_GPIOA, ENABLE);
+    printf("Woke up from stop mode.\n");
 }
 
 static void PrepareDataPacket(LoRaPacket* packet, float m10, float m30, float m50, float temp) {

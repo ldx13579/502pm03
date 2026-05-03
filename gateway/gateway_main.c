@@ -149,7 +149,7 @@ static void process_received_data(LoRaPacket* packet) {
     DroughtIndex_AddHistory(packet->node_id, compensated_10cm, compensated_30cm, compensated_50cm);
     
     uint32_t timestamp = (uint32_t)time(NULL);
-    SoilClassifier_AddData(compensated_10cm, compensated_30cm, compensated_50cm, timestamp);
+    SoilClassifier_AddData(packet->node_id, compensated_10cm, compensated_30cm, compensated_50cm, timestamp);
     
     printf("Processed data (Kalman + TempComp):\n");
     printf("  10cm: %.2f%%, 30cm: %.2f%%, 50cm: %.2f%%\n",
@@ -158,10 +158,13 @@ static void process_received_data(LoRaPacket* packet) {
     DroughtLevel level = DroughtIndex_GetLevel(packet->node_id);
     printf("  Drought Level: %s\n", DroughtIndex_GetLevelString(level));
     
-    if (SoilClassifier_HasEnoughData()) {
-        SoilClassificationResult result = SoilClassifier_GetClassification();
+    if (SoilClassifier_HasEnoughData(packet->node_id)) {
+        SoilClassificationResult result = SoilClassifier_GetClassification(packet->node_id);
         printf("  Soil Type: %s (confidence: %.1f%%)\n",
                SoilClassifier_GetTypeString(result.type), result.confidence * 100);
+        printf("  Weighted Thresholds: WP=%.1f%%, FC=%.1f%%\n",
+               SoilClassifier_GetWeightedWiltingPoint(packet->node_id),
+               SoilClassifier_GetWeightedFieldCapacity(packet->node_id));
     }
 }
 
@@ -471,7 +474,7 @@ static void simulate_soil_type_data(SoilType type, uint8_t sample_count) {
         }
         
         uint32_t timestamp = (uint32_t)time(NULL) + i * 30 * 60;
-        SoilClassifier_AddData(m10, m30, m50, timestamp);
+        SoilClassifier_AddData(1, m10, m30, m50, timestamp);
         
         if (i % 5 == 0 || i == sample_count - 1) {
             printf("  Sample %d: 10cm=%.1f%%, 30cm=%.1f%%, 50cm=%.1f%%\n",
@@ -479,18 +482,23 @@ static void simulate_soil_type_data(SoilType type, uint8_t sample_count) {
         }
     }
     
-    printf("\nSimulation complete. Data added to classifier.\n");
+    printf("\nSimulation complete. Data added to Node 1 classifier.\n");
     
-    if (SoilClassifier_HasEnoughData()) {
+    if (SoilClassifier_HasEnoughData(1)) {
         SoilTextureFeatures features;
-        SoilClassifier_ExtractFeatures(&features);
+        SoilClassifier_ExtractFeatures(1, &features);
         SoilClassifier_PrintFeatures(&features);
         
         TextureScores scores = SoilClassifier_CalculateScores(&features);
         SoilClassifier_PrintScores(&scores);
         
-        SoilClassificationResult result = SoilClassifier_GetClassification();
+        SoilClassificationResult result = SoilClassifier_GetClassification(1);
         SoilClassifier_PrintResult(&result);
+        
+        printf("\nWeighted Thresholds (real-time):\n");
+        printf("  WP:  %.1f%%\n", SoilClassifier_GetWeightedWiltingPoint(1));
+        printf("  FC:  %.1f%%\n", SoilClassifier_GetWeightedFieldCapacity(1));
+        printf("  Sat: %.1f%%\n", SoilClassifier_GetWeightedSaturation(1));
         
         if (result.type == type) {
             printf("\n✓ Classification CORRECT!\n");
@@ -526,48 +534,16 @@ static void test_soil_classifier(void) {
 static void show_current_soil_classification(void) {
     printf("\n=== Current Soil Classification Status ===\n");
     
-    SoilClassificationResult result = SoilClassifier_GetClassification();
+    SoilClassifier_PrintAllNodes();
     
-    if (SoilClassifier_HasEnoughData()) {
-        SoilTextureFeatures features;
-        SoilClassifier_ExtractFeatures(&features);
-        SoilClassifier_PrintFeatures(&features);
-        
-        TextureScores scores = SoilClassifier_CalculateScores(&features);
-        SoilClassifier_PrintScores(&scores);
-        
-        SoilClassifier_PrintResult(&result);
-        
-        printf("\nIrrigation Recommendations based on soil type:\n");
-        switch (result.type) {
-            case SOIL_SAND:
-                printf("  - Sandy soil: Frequent, light irrigation (loses water quickly)\n");
-                printf("  - Optimal: 15-20mm every 2-3 days\n");
-                printf("  - Critical: Below 5%% (wilting point)\n");
-                break;
-            case SOIL_LOAM:
-                printf("  - Loamy soil: Balanced irrigation (ideal texture)\n");
-                printf("  - Optimal: 20-25mm every 3-4 days\n");
-                printf("  - Critical: Below 12%% (wilting point)\n");
-                break;
-            case SOIL_CLAY:
-                printf("  - Clay soil: Infrequent, deep irrigation (holds water well)\n");
-                printf("  - Optimal: 25-30mm every 5-7 days\n");
-                printf("  - Critical: Below 18%% (wilting point)\n");
-                printf("  - Warning: Risk of runoff and waterlogging\n");
-                break;
-            default:
-                printf("  - Unknown soil type, using default loam settings\n");
-                break;
-        }
-    } else {
-        printf("Not enough data for classification.\n");
-        printf("Current data count: %d (need at least %d)\n",
-               (int)SoilClassifier_HasEnoughData(), INFILTRATION_RATE_WINDOW * 2);
-        printf("Current classification defaults to: %s\n",
-               SoilClassifier_GetTypeString(result.type));
-        SoilClassifier_PrintResult(&result);
-    }
+    printf("\nKey Improvements:\n");
+    printf("  - Each node has its own independent soil classifier\n");
+    printf("  - Real-time weighted thresholds update (no need to wait for 3 stable)\n");
+    printf("  - Weight = confidence * 0.3, smooth transition using EWMA\n");
+    printf("\nIrrigation Recommendations based on soil type:\n");
+    printf("  - Sandy soil:  15-20mm every 2-3 days, WP=5%%\n");
+    printf("  - Loamy soil:  20-25mm every 3-4 days, WP=12%%\n");
+    printf("  - Clay soil:   25-30mm every 5-7 days, WP=18%%\n");
 }
 
 static void handle_user_input(char choice) {
