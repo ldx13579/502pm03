@@ -19,4 +19,10 @@ uint8_t Kalman_WasLastOutlier(KalmanFilter* kf);
 uint8_t Kalman_GetOutlierCount(KalmanFilter* kf);
 float Kalman_GetLastResidual(KalmanFilter* kf);
 
+float Kalman_GetEffectiveR(KalmanFilter* kf);
+float Kalman_GetBaseR(KalmanFilter* kf);
+float Kalman_GetResidualRatio(KalmanFilter* kf);
+void Kalman_SetAdaptiveScale(KalmanFilter* kf, float scale);
+void Kalman_SetMaxRMultiplier(KalmanFilter* kf, float max_mult);
+
 #endif

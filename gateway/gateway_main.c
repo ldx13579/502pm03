@@ -231,44 +231,54 @@ static void test_dynamic_calibration(void) {
 }
 
 static void test_kalman_residual(void) {
-    printf("\n=== Testing Kalman Filter Residual Detection ===\n");
+    printf("\n=== Testing Kalman Filter with Dynamic Observation Noise ===\n");
+    printf("=== Adaptive R based on Residual/Threshold Ratio ===\n\n");
     
     KalmanFilter test_filter;
     Kalman_Init(&test_filter, 50.0f, 0.01f, 0.1f);
     Kalman_SetResidualThreshold(&test_filter, KALMAN_RESIDUAL_THRESHOLD);
-    Kalman_SetOutlierWeight(&test_filter, KALMAN_OUTLIER_WEIGHT);
     
     printf("Initial estimate: %.2f\n", Kalman_GetEstimate(&test_filter));
+    printf("Base R (measurement noise): %.4f\n", KALMAN_MEASUREMENT_NOISE);
     printf("Residual threshold: %.1f\n", KALMAN_RESIDUAL_THRESHOLD);
-    printf("Outlier weight: %.2f\n\n", KALMAN_OUTLIER_WEIGHT);
+    printf("Adaptive scale: %.1f\n", 2.0f);
+    printf("Max R multiplier: %.1f\n\n", 100.0f);
     
-    float normal_values[] = {50.5f, 49.8f, 50.2f, 49.5f, 50.1f};
-    float outlier_values[] = {60.0f, 35.0f, 55.0f};
+    printf("Formula: R_effective = R_base * (1 + (ratio - 1) * scale) when ratio > 1\n");
+    printf("Where: ratio = |residual| / threshold\n\n");
     
-    printf("Processing normal values:\n");
-    for (uint8_t i = 0; i < 5; i++) {
-        float result = Kalman_Update(&test_filter, normal_values[i]);
+    float test_values[] = {50.2f, 50.5f, 49.8f, 52.0f, 56.0f, 45.0f, 65.0f, 51.0f, 50.5f};
+    uint8_t test_count = 9;
+    
+    printf("----------------------------------------------------------------\n");
+    printf("Input   | Output  | Residual | Ratio | R_base  | R_eff   | Outlier\n");
+    printf("----------------------------------------------------------------\n");
+    
+    for (uint8_t i = 0; i < test_count; i++) {
+        float result = Kalman_Update(&test_filter, test_values[i]);
         float residual = Kalman_GetLastResidual(&test_filter);
+        float ratio = Kalman_GetResidualRatio(&test_filter);
+        float R_base = Kalman_GetBaseR(&test_filter);
+        float R_eff = Kalman_GetEffectiveR(&test_filter);
         uint8_t was_outlier = Kalman_WasLastOutlier(&test_filter);
         
-        printf("  Input: %.2f → Output: %.2f, Residual: %.2f, Outlier: %s\n",
-               normal_values[i], result, residual, was_outlier ? "Yes" : "No");
+        printf("%6.2f  | %6.2f  | %8.2f  | %5.2f | %7.4f | %7.4f | %s\n",
+               test_values[i], result, residual, ratio, R_base, R_eff, 
+               was_outlier ? "Yes" : "No");
     }
     
-    printf("\nProcessing outlier values:\n");
-    for (uint8_t i = 0; i < 3; i++) {
-        float result = Kalman_Update(&test_filter, outlier_values[i]);
-        float residual = Kalman_GetLastResidual(&test_filter);
-        uint8_t was_outlier = Kalman_WasLastOutlier(&test_filter);
-        
-        printf("  Input: %.2f → Output: %.2f, Residual: %.2f, Outlier: %s\n",
-               outlier_values[i], result, residual, was_outlier ? "Yes" : "No");
-    }
+    printf("----------------------------------------------------------------\n");
+    
+    printf("\nAnalysis:\n");
+    printf("- When ratio <= 1: R_effective = R_base (normal operation)\n");
+    printf("- When ratio > 1:  R_effective increases with residual magnitude\n");
+    printf("- Larger residuals → larger R_effective → smaller Kalman gain K\n");
+    printf("- This means outliers have less impact on the estimate\n");
     
     printf("\nFinal estimate: %.2f\n", Kalman_GetEstimate(&test_filter));
     printf("Total outliers detected: %d\n", Kalman_GetOutlierCount(&test_filter));
     
-    printf("\nKalman filter residual detection test completed.\n");
+    printf("\nAdaptive Kalman filter test completed.\n");
 }
 
 static void handle_user_input(char choice) {

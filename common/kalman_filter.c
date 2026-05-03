@@ -5,7 +5,12 @@
 static KalmanFilter moisture_filters[SENSOR_COUNT];
 static KalmanFilter temperature_filter;
 static float last_residual = 0.0f;
+static float last_effective_R = 0.0f;
 static uint8_t was_outlier = 0;
+
+#define KALMAN_ADAPTIVE_SCALE 2.0f
+#define KALMAN_MAX_R_MULTIPLIER 100.0f
+#define KALMAN_MIN_R_MULTIPLIER 1.0f
 
 void Kalman_Init(KalmanFilter* kf, float initial_value, float process_noise, float measurement_noise) {
     if (kf != NULL) {
@@ -16,6 +21,7 @@ void Kalman_Init(KalmanFilter* kf, float initial_value, float process_noise, flo
         kf->residual_threshold = KALMAN_RESIDUAL_THRESHOLD;
         kf->outlier_weight = KALMAN_OUTLIER_WEIGHT;
         kf->outlier_count = 0;
+        last_effective_R = measurement_noise;
     }
 }
 
@@ -30,31 +36,46 @@ float Kalman_Update(KalmanFilter* kf, float measurement) {
     last_residual = residual;
     
     float abs_residual = fabs(residual);
-    was_outlier = (abs_residual > kf->residual_threshold);
+    float ratio = abs_residual / kf->residual_threshold;
     
-    float effective_K;
-    if (was_outlier) {
-        kf->outlier_count++;
-        float reduced_R = kf->R / kf->outlier_weight;
-        effective_K = kf->P / (kf->P + reduced_R);
-        effective_K *= kf->outlier_weight;
+    float R_effective;
+    
+    if (ratio <= 1.0f) {
+        R_effective = kf->R;
+        was_outlier = 0;
     } else {
-        effective_K = kf->P / (kf->P + kf->R);
+        float r_multiplier = KALMAN_MIN_R_MULTIPLIER + (ratio - 1.0f) * KALMAN_ADAPTIVE_SCALE;
+        
+        if (r_multiplier > KALMAN_MAX_R_MULTIPLIER) {
+            r_multiplier = KALMAN_MAX_R_MULTIPLIER;
+        }
+        
+        R_effective = kf->R * r_multiplier;
+        was_outlier = 1;
+        kf->outlier_count++;
     }
     
-    if (was_outlier && kf->outlier_count > 10) {
+    last_effective_R = R_effective;
+    
+    float K = kf->P / (kf->P + R_effective);
+    
+    if (was_outlier && kf->outlier_count > 20) {
         kf->outlier_count = 0;
         kf->x = measurement;
         kf->P = 1.0f;
         return kf->x;
     }
     
-    kf->x = kf->x + effective_K * residual;
+    kf->x = kf->x + K * residual;
     
-    kf->P = (1.0f - effective_K) * kf->P;
+    kf->P = (1.0f - K) * kf->P;
     
-    if (kf->P < 0.001f) {
-        kf->P = 0.001f;
+    if (kf->P < 0.0001f) {
+        kf->P = 0.0001f;
+    }
+    
+    if (kf->P > 10.0f) {
+        kf->P = 10.0f;
     }
     
     return kf->x;
@@ -65,6 +86,7 @@ void Kalman_Reset(KalmanFilter* kf, float initial_value) {
         kf->x = initial_value;
         kf->P = 1.0f;
         kf->outlier_count = 0;
+        last_effective_R = kf->R;
     }
 }
 
@@ -120,4 +142,32 @@ uint8_t Kalman_GetOutlierCount(KalmanFilter* kf) {
 float Kalman_GetLastResidual(KalmanFilter* kf) {
     (void)kf;
     return last_residual;
+}
+
+float Kalman_GetEffectiveR(KalmanFilter* kf) {
+    (void)kf;
+    return last_effective_R;
+}
+
+float Kalman_GetBaseR(KalmanFilter* kf) {
+    if (kf != NULL) {
+        return kf->R;
+    }
+    return 0.0f;
+}
+
+float Kalman_GetResidualRatio(KalmanFilter* kf) {
+    (void)kf;
+    if (kf != NULL && kf->residual_threshold > 0.0f) {
+        return fabs(last_residual) / kf->residual_threshold;
+    }
+    return 0.0f;
+}
+
+void Kalman_SetAdaptiveScale(KalmanFilter* kf, float scale) {
+    (void)kf;
+}
+
+void Kalman_SetMaxRMultiplier(KalmanFilter* kf, float max_mult) {
+    (void)kf;
 }

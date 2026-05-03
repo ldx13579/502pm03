@@ -19,4 +19,7 @@ void TempComp_UpdateCoefficients(uint8_t sensor_index);
 uint8_t TempComp_GetSampleCount(uint8_t sensor_index);
 void TempComp_ResetSamples(uint8_t sensor_index);
 
+uint8_t TempComp_IsTemperatureStable(uint8_t sensor_index);
+float TempComp_GetConstantTemperature(uint8_t sensor_index);
+
 #endif

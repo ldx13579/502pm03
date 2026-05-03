@@ -199,12 +199,13 @@ float Interpolation_CalculateWaterPotential(float moisture, float temperature) {
 }
 
 void Spline_Init(CubicSpline* spline, float x[], float y[], uint8_t count) {
-    if (spline == NULL || count < 2 || x == NULL || y == NULL) {
+    if (spline == NULL || count < 2 || x == NULL || y == NULL || count > MAX_SPLINE_NODES) {
         return;
     }
     
     memset(spline, 0, sizeof(CubicSpline));
     spline->point_count = count;
+    spline->is_initialized = 1;
     
     for (uint8_t i = 0; i < count; i++) {
         spline->position[i] = x[i];
@@ -212,59 +213,71 @@ void Spline_Init(CubicSpline* spline, float x[], float y[], uint8_t count) {
     }
     
     if (count == 2) {
-        spline->coeffs[0].x = x[0];
+        spline->coeffs[0].x_start = x[0];
+        spline->coeffs[0].x_end = x[1];
         spline->coeffs[0].a = 0.0f;
         spline->coeffs[0].b = 0.0f;
         spline->coeffs[0].c = (y[1] - y[0]) / (x[1] - x[0]);
         spline->coeffs[0].d = y[0];
+        spline->M[0] = 0.0f;
+        spline->M[1] = 0.0f;
         return;
     }
     
     uint8_t n = count - 1;
-    float h[NODE_COUNT], alpha[NODE_COUNT], l[NODE_COUNT], mu[NODE_COUNT], z[NODE_COUNT];
-    float c[NODE_COUNT], b[NODE_COUNT], d[NODE_COUNT];
+    float h[MAX_SPLINE_NODES];
+    float lambda[MAX_SPLINE_NODES];
+    float mu_[MAX_SPLINE_NODES];
+    float d_[MAX_SPLINE_NODES];
+    float M_[MAX_SPLINE_NODES];
+    float beta[MAX_SPLINE_NODES];
     
     for (uint8_t i = 0; i < n; i++) {
         h[i] = x[i + 1] - x[i];
     }
     
     for (uint8_t i = 1; i < n; i++) {
-        alpha[i] = 3.0f * (y[i + 1] - y[i]) / h[i] - 3.0f * (y[i] - y[i - 1]) / h[i - 1];
+        lambda[i] = h[i] / (h[i - 1] + h[i]);
+        mu_[i] = 1.0f - lambda[i];
+        float dy1 = (y[i] - y[i - 1]) / h[i - 1];
+        float dy2 = (y[i + 1] - y[i]) / h[i];
+        d_[i] = 6.0f * (dy2 - dy1) / (h[i - 1] + h[i]);
     }
     
-    l[0] = 1.0f;
-    mu[0] = 0.0f;
-    z[0] = 0.0f;
+    spline->M[0] = 0.0f;
+    spline->M[n] = 0.0f;
     
-    for (uint8_t i = 1; i < n; i++) {
-        l[i] = 2.0f * (x[i + 1] - x[i - 1]) - h[i - 1] * mu[i - 1];
-        if (fabs(l[i]) < 0.0001f) l[i] = 0.0001f;
-        mu[i] = h[i] / l[i];
-        z[i] = (alpha[i] - h[i - 1] * z[i - 1]) / l[i];
-    }
-    
-    l[n] = 1.0f;
-    z[n] = 0.0f;
-    c[n] = 0.0f;
-    
-    for (int8_t j = n - 1; j >= 0; j--) {
-        c[j] = z[j] - mu[j] * c[j + 1];
-        if (h[j] < 0.0001f) h[j] = 0.0001f;
-        b[j] = (y[j + 1] - y[j]) / h[j] - h[j] * (c[j + 1] + 2.0f * c[j]) / 3.0f;
-        d[j] = y[j];
+    if (n >= 2) {
+        beta[1] = 2.0f;
+        M_[1] = d_[1] / beta[1];
+        
+        for (uint8_t i = 2; i < n; i++) {
+            beta[i] = 2.0f - mu_[i] * lambda[i - 1] / beta[i - 1];
+            M_[i] = (d_[i] - mu_[i] * M_[i - 1]) / beta[i];
+        }
+        
+        for (int8_t i = n - 1; i >= 1; i--) {
+            spline->M[i] = M_[i] - lambda[i] * spline->M[i + 1];
+        }
     }
     
     for (uint8_t i = 0; i < n; i++) {
-        spline->coeffs[i].a = 0.0f;
-        spline->coeffs[i].b = b[i];
-        spline->coeffs[i].c = c[i];
-        spline->coeffs[i].d = d[i];
-        spline->coeffs[i].x = x[i];
+        spline->coeffs[i].x_start = x[i];
+        spline->coeffs[i].x_end = x[i + 1];
+        spline->coeffs[i].d = y[i];
+        spline->coeffs[i].c = spline->M[i] / 2.0f;
+        
+        if (h[i] < 0.0001f) h[i] = 0.0001f;
+        
+        spline->coeffs[i].a = (spline->M[i + 1] - spline->M[i]) / (6.0f * h[i]);
+        spline->coeffs[i].b = (y[i + 1] - y[i]) / h[i] 
+                               - h[i] * (2.0f * spline->M[i] + spline->M[i + 1]) / 6.0f;
+        spline->coeffs[i].M = spline->M[i];
     }
 }
 
 float Spline_Evaluate(CubicSpline* spline, float x) {
-    if (spline == NULL || spline->point_count < 2) {
+    if (spline == NULL || spline->point_count < 2 || !spline->is_initialized) {
         return 0.0f;
     }
     
@@ -280,14 +293,14 @@ float Spline_Evaluate(CubicSpline* spline, float x) {
     
     uint8_t i = 0;
     for (i = 0; i < n; i++) {
-        if (x >= spline->position[i] && x <= spline->position[i + 1]) {
+        if (x >= spline->coeffs[i].x_start && x <= spline->coeffs[i].x_end) {
             break;
         }
     }
     
     if (i >= n) i = n - 1;
     
-    float dx = x - spline->coeffs[i].x;
+    float dx = x - spline->coeffs[i].x_start;
     float dx2 = dx * dx;
     float dx3 = dx2 * dx;
     
