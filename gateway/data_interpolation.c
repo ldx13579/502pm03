@@ -5,8 +5,10 @@
 #include "node_manager.h"
 
 static const float depths[] = {10.0f, 30.0f, 50.0f};
+static NodeInfo* node_data_ref[NODE_COUNT];
 
 void Interpolation_Init(void) {
+    DroughtIndex_Init();
 }
 
 float Interpolation_Linear(float x1, float y1, float x2, float y2, float x) {
@@ -105,11 +107,25 @@ void Interpolation_GenerateHorizontalProfile(HorizontalWaterPotential* profile) 
             profile->moisture_10cm[count] = node->last_data.moisture[DEPTH_10CM];
             profile->moisture_30cm[count] = node->last_data.moisture[DEPTH_30CM];
             profile->moisture_50cm[count] = node->last_data.moisture[DEPTH_50CM];
+            
+            profile->water_potential_10cm[count] = Interpolation_CalculateWaterPotential(
+                profile->moisture_10cm[count], node->last_data.temperature);
+            profile->water_potential_30cm[count] = Interpolation_CalculateWaterPotential(
+                profile->moisture_30cm[count], node->last_data.temperature);
+            profile->water_potential_50cm[count] = Interpolation_CalculateWaterPotential(
+                profile->moisture_50cm[count], node->last_data.temperature);
+            
             count++;
         }
     }
     
     profile->node_count = count;
+    
+    if (count >= 2) {
+        Spline_Init(&profile->spline_10cm, profile->position, profile->water_potential_10cm, count);
+        Spline_Init(&profile->spline_30cm, profile->position, profile->water_potential_30cm, count);
+        Spline_Init(&profile->spline_50cm, profile->position, profile->water_potential_50cm, count);
+    }
 }
 
 void Interpolation_PrintVerticalProfile(VerticalDroughtProfile* profile) {
@@ -139,15 +155,26 @@ void Interpolation_PrintHorizontalProfile(HorizontalWaterPotential* profile) {
     }
     
     printf("\n=== Horizontal Water Potential Profile ===\n");
-    printf("Position (m) | 10cm (%%) | 30cm (%%) | 50cm (%%)\n");
-    printf("-------------|----------|----------|----------\n");
+    printf("Position (m) | 10cm (%%) | 10cm (kPa) | 30cm (%%) | 30cm (kPa) | 50cm (%%) | 50cm (kPa)\n");
+    printf("-------------|----------|-----------|----------|-----------|----------|-----------\n");
     
     for (uint8_t i = 0; i < profile->node_count; i++) {
-        printf("%13.1f | %8.2f | %8.2f | %8.2f\n",
+        printf("%13.1f | %8.2f | %9.2f | %8.2f | %9.2f | %8.2f | %9.2f\n",
                profile->position[i],
-               profile->moisture_10cm[i],
-               profile->moisture_30cm[i],
-               profile->moisture_50cm[i]);
+               profile->moisture_10cm[i], profile->water_potential_10cm[i],
+               profile->moisture_30cm[i], profile->water_potential_30cm[i],
+               profile->moisture_50cm[i], profile->water_potential_50cm[i]);
+    }
+    
+    if (profile->node_count >= 2) {
+        printf("\n=== Continuous Spline Curve Points ===\n");
+        SplineCurve curve;
+        float start_x = profile->position[0];
+        float end_x = profile->position[profile->node_count - 1];
+        
+        printf("\n10cm Depth Water Potential Curve:\n");
+        Spline_GenerateCurve(&profile->spline_10cm, &curve, start_x, end_x, 20);
+        Spline_PrintCurve(&curve, "Position (m), Potential (kPa)");
     }
 }
 
@@ -169,4 +196,279 @@ float Interpolation_CalculateWaterPotential(float moisture, float temperature) {
     float psi = -powf(powf(1.0f / se, 1.0f / m) - 1.0f, 1.0f / n) / alpha;
     
     return psi;
+}
+
+void Spline_Init(CubicSpline* spline, float x[], float y[], uint8_t count) {
+    if (spline == NULL || count < 2 || x == NULL || y == NULL) {
+        return;
+    }
+    
+    memset(spline, 0, sizeof(CubicSpline));
+    spline->point_count = count;
+    
+    for (uint8_t i = 0; i < count; i++) {
+        spline->position[i] = x[i];
+        spline->value[i] = y[i];
+    }
+    
+    if (count == 2) {
+        spline->coeffs[0].x = x[0];
+        spline->coeffs[0].a = 0.0f;
+        spline->coeffs[0].b = 0.0f;
+        spline->coeffs[0].c = (y[1] - y[0]) / (x[1] - x[0]);
+        spline->coeffs[0].d = y[0];
+        return;
+    }
+    
+    uint8_t n = count - 1;
+    float h[NODE_COUNT], alpha[NODE_COUNT], l[NODE_COUNT], mu[NODE_COUNT], z[NODE_COUNT];
+    float c[NODE_COUNT], b[NODE_COUNT], d[NODE_COUNT];
+    
+    for (uint8_t i = 0; i < n; i++) {
+        h[i] = x[i + 1] - x[i];
+    }
+    
+    for (uint8_t i = 1; i < n; i++) {
+        alpha[i] = 3.0f * (y[i + 1] - y[i]) / h[i] - 3.0f * (y[i] - y[i - 1]) / h[i - 1];
+    }
+    
+    l[0] = 1.0f;
+    mu[0] = 0.0f;
+    z[0] = 0.0f;
+    
+    for (uint8_t i = 1; i < n; i++) {
+        l[i] = 2.0f * (x[i + 1] - x[i - 1]) - h[i - 1] * mu[i - 1];
+        if (fabs(l[i]) < 0.0001f) l[i] = 0.0001f;
+        mu[i] = h[i] / l[i];
+        z[i] = (alpha[i] - h[i - 1] * z[i - 1]) / l[i];
+    }
+    
+    l[n] = 1.0f;
+    z[n] = 0.0f;
+    c[n] = 0.0f;
+    
+    for (int8_t j = n - 1; j >= 0; j--) {
+        c[j] = z[j] - mu[j] * c[j + 1];
+        if (h[j] < 0.0001f) h[j] = 0.0001f;
+        b[j] = (y[j + 1] - y[j]) / h[j] - h[j] * (c[j + 1] + 2.0f * c[j]) / 3.0f;
+        d[j] = y[j];
+    }
+    
+    for (uint8_t i = 0; i < n; i++) {
+        spline->coeffs[i].a = 0.0f;
+        spline->coeffs[i].b = b[i];
+        spline->coeffs[i].c = c[i];
+        spline->coeffs[i].d = d[i];
+        spline->coeffs[i].x = x[i];
+    }
+}
+
+float Spline_Evaluate(CubicSpline* spline, float x) {
+    if (spline == NULL || spline->point_count < 2) {
+        return 0.0f;
+    }
+    
+    uint8_t n = spline->point_count - 1;
+    
+    if (x <= spline->position[0]) {
+        return spline->value[0];
+    }
+    
+    if (x >= spline->position[n]) {
+        return spline->value[n];
+    }
+    
+    uint8_t i = 0;
+    for (i = 0; i < n; i++) {
+        if (x >= spline->position[i] && x <= spline->position[i + 1]) {
+            break;
+        }
+    }
+    
+    if (i >= n) i = n - 1;
+    
+    float dx = x - spline->coeffs[i].x;
+    float dx2 = dx * dx;
+    float dx3 = dx2 * dx;
+    
+    return spline->coeffs[i].d + spline->coeffs[i].b * dx + 
+           spline->coeffs[i].c * dx2 + spline->coeffs[i].a * dx3;
+}
+
+void Spline_GenerateCurve(CubicSpline* spline, SplineCurve* curve, float start_x, float end_x, uint8_t points) {
+    if (spline == NULL || curve == NULL || points < 2) {
+        return;
+    }
+    
+    if (points > SPLINE_INTERPOLATION_POINTS) {
+        points = SPLINE_INTERPOLATION_POINTS;
+    }
+    
+    float step = (end_x - start_x) / (points - 1);
+    curve->count = points;
+    
+    for (uint8_t i = 0; i < points; i++) {
+        curve->x[i] = start_x + step * i;
+        curve->y[i] = Spline_Evaluate(spline, curve->x[i]);
+    }
+}
+
+void Spline_PrintCurve(SplineCurve* curve, const char* label) {
+    if (curve == NULL || curve->count == 0) {
+        printf("No curve data available.\n");
+        return;
+    }
+    
+    printf("\n%s\n", label ? label : "Curve Points");
+    printf("X          | Y\n");
+    printf("-----------|-----------\n");
+    
+    for (uint8_t i = 0; i < curve->count; i++) {
+        printf("%10.2f | %9.2f\n", curve->x[i], curve->y[i]);
+    }
+}
+
+void DroughtIndex_Init(void) {
+    for (uint8_t i = 0; i < NODE_COUNT; i++) {
+        NodeInfo* node = NodeManager_GetNodeInfo(i + 1);
+        if (node != NULL) {
+            node->history_index = 0;
+            memset(node->moisture_history, 0, sizeof(node->moisture_history));
+        }
+    }
+}
+
+DroughtLevel DroughtIndex_Calculate(float current_moisture, float avg_moisture, float std_dev) {
+    if (std_dev < 0.001f) {
+        std_dev = 0.001f;
+    }
+    
+    float spi = (current_moisture - avg_moisture) / std_dev;
+    
+    if (spi >= 1.0f) {
+        return DROUGHT_NONE;
+    } else if (spi >= 0.0f) {
+        return DROUGHT_NONE;
+    } else if (spi >= -1.0f) {
+        return DROUGHT_MILD;
+    } else if (spi >= -1.5f) {
+        return DROUGHT_MODERATE;
+    } else if (spi >= -2.0f) {
+        return DROUGHT_SEVERE;
+    } else {
+        return DROUGHT_EXTREME;
+    }
+}
+
+void DroughtIndex_AddHistory(uint8_t node_id, float moisture_10cm, float moisture_30cm, float moisture_50cm) {
+    NodeInfo* node = NodeManager_GetNodeInfo(node_id);
+    if (node == NULL) {
+        return;
+    }
+    
+    node->moisture_history[node->history_index][DEPTH_10CM] = moisture_10cm;
+    node->moisture_history[node->history_index][DEPTH_30CM] = moisture_30cm;
+    node->moisture_history[node->history_index][DEPTH_50CM] = moisture_50cm;
+    
+    node->history_index = (node->history_index + 1) % DROUGHT_INDEX_HISTORY_SIZE;
+}
+
+float DroughtIndex_GetAverage(uint8_t node_id, uint8_t depth) {
+    NodeInfo* node = NodeManager_GetNodeInfo(node_id);
+    if (node == NULL || depth >= SENSOR_COUNT) {
+        return 0.0f;
+    }
+    
+    float sum = 0.0f;
+    uint8_t count = 0;
+    
+    for (uint8_t i = 0; i < DROUGHT_INDEX_HISTORY_SIZE; i++) {
+        if (node->moisture_history[i][depth] > 0.0f) {
+            sum += node->moisture_history[i][depth];
+            count++;
+        }
+    }
+    
+    if (count == 0) {
+        return 50.0f;
+    }
+    
+    return sum / count;
+}
+
+float DroughtIndex_GetStdDev(uint8_t node_id, uint8_t depth) {
+    NodeInfo* node = NodeManager_GetNodeInfo(node_id);
+    if (node == NULL || depth >= SENSOR_COUNT) {
+        return 10.0f;
+    }
+    
+    float avg = DroughtIndex_GetAverage(node_id, depth);
+    float sum_sq = 0.0f;
+    uint8_t count = 0;
+    
+    for (uint8_t i = 0; i < DROUGHT_INDEX_HISTORY_SIZE; i++) {
+        if (node->moisture_history[i][depth] > 0.0f) {
+            float diff = node->moisture_history[i][depth] - avg;
+            sum_sq += diff * diff;
+            count++;
+        }
+    }
+    
+    if (count < 2) {
+        return 10.0f;
+    }
+    
+    return sqrtf(sum_sq / (count - 1));
+}
+
+DroughtLevel DroughtIndex_GetLevel(uint8_t node_id) {
+    NodeInfo* node = NodeManager_GetNodeInfo(node_id);
+    if (node == NULL || !node->is_active) {
+        return DROUGHT_NONE;
+    }
+    
+    float avg_moisture = 0.0f;
+    float avg_historical = 0.0f;
+    float avg_stddev = 0.0f;
+    
+    for (uint8_t i = 0; i < SENSOR_COUNT; i++) {
+        avg_moisture += node->last_data.moisture[i];
+        avg_historical += DroughtIndex_GetAverage(node_id, i);
+        avg_stddev += DroughtIndex_GetStdDev(node_id, i);
+    }
+    
+    avg_moisture /= SENSOR_COUNT;
+    avg_historical /= SENSOR_COUNT;
+    avg_stddev /= SENSOR_COUNT;
+    
+    return DroughtIndex_Calculate(avg_moisture, avg_historical, avg_stddev);
+}
+
+void DroughtIndex_Print(DroughtIndex* index) {
+    if (index == NULL) {
+        return;
+    }
+    
+    printf("\n=== Drought Index ===\n");
+    printf("Node ID: %d\n", index->node_id);
+    printf("SPI Value: %.2f\n", index->spi_value);
+    printf("Drought Level: %s\n", DroughtIndex_GetLevelString(index->level));
+    printf("Average Moisture: %.2f%%\n", index->average_moisture);
+}
+
+const char* DroughtIndex_GetLevelString(DroughtLevel level) {
+    switch (level) {
+        case DROUGHT_NONE:
+            return "No Drought (Wet/Normal)";
+        case DROUGHT_MILD:
+            return "Mild Drought";
+        case DROUGHT_MODERATE:
+            return "Moderate Drought";
+        case DROUGHT_SEVERE:
+            return "Severe Drought";
+        case DROUGHT_EXTREME:
+            return "Extreme Drought";
+        default:
+            return "Unknown";
+    }
 }

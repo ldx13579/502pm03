@@ -13,12 +13,21 @@ typedef struct {
 
 typedef struct {
     uint8_t preamble;
+    uint8_t sync_type;
+    uint8_t source_slot;
+    uint32_t cycle_counter;
+    uint16_t crc;
+} SyncPacket;
+
+typedef struct {
+    uint8_t preamble;
     uint8_t node_id;
     uint8_t slot_id;
     float moisture_10cm;
     float moisture_30cm;
     float moisture_50cm;
     float temperature;
+    uint32_t cycle_counter;
     uint16_t crc;
 } LoRaPacket;
 
@@ -26,6 +35,10 @@ typedef struct {
     float slope;
     float intercept;
     float temp_coefficient;
+    float last_temp;
+    uint8_t sample_count;
+    float temp_sum;
+    float reading_sum[SENSOR_COUNT];
 } CalibrationParams;
 
 typedef struct {
@@ -33,6 +46,9 @@ typedef struct {
     float P;
     float Q;
     float R;
+    float residual_threshold;
+    float outlier_weight;
+    uint8_t outlier_count;
 } KalmanFilter;
 
 typedef struct {
@@ -40,6 +56,38 @@ typedef struct {
     uint8_t slot_id;
     uint8_t is_active;
     SensorData last_data;
+    float moisture_history[DROUGHT_INDEX_HISTORY_SIZE][SENSOR_COUNT];
+    uint8_t history_index;
 } NodeInfo;
+
+typedef struct {
+    float a;
+    float b;
+    float c;
+    float d;
+    float x;
+} SplineCoefficient;
+
+typedef struct {
+    float position[SENSOR_COUNT];
+    float value[SENSOR_COUNT];
+    SplineCoefficient coeffs[SENSOR_COUNT - 1];
+    uint8_t point_count;
+} CubicSpline;
+
+typedef enum {
+    DROUGHT_NONE = 0,
+    DROUGHT_MILD = 1,
+    DROUGHT_MODERATE = 2,
+    DROUGHT_SEVERE = 3,
+    DROUGHT_EXTREME = 4
+} DroughtLevel;
+
+typedef struct {
+    float spi_value;
+    DroughtLevel level;
+    float average_moisture;
+    uint8_t node_id;
+} DroughtIndex;
 
 #endif

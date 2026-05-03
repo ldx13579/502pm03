@@ -12,6 +12,7 @@ static void GPIO_Config(void);
 static void delay_ms(uint32_t ms);
 static void EnterLowPowerMode(void);
 static void WakeUpFromLowPower(void);
+static void PrepareDataPacket(LoRaPacket* packet, float m10, float m30, float m50, float temp);
 
 void main(void) {
     SystemClock_Config();
@@ -23,6 +24,10 @@ void main(void) {
     while (1) {
         TDMA_WaitForMySlot();
         
+        if (!TDMA_IsTransmissionAllowed()) {
+            continue;
+        }
+        
         ADC_WakeUp();
         float moisture_10cm = ADC_ReadMoisture(DEPTH_10CM);
         float moisture_30cm = ADC_ReadMoisture(DEPTH_30CM);
@@ -31,12 +36,7 @@ void main(void) {
         ADC_EnterLowPower();
         
         LoRaPacket packet;
-        packet.node_id = NODE_ID;
-        packet.slot_id = TDMA_GetMySlot();
-        packet.moisture_10cm = moisture_10cm;
-        packet.moisture_30cm = moisture_30cm;
-        packet.moisture_50cm = moisture_50cm;
-        packet.temperature = temperature;
+        PrepareDataPacket(&packet, moisture_10cm, moisture_30cm, moisture_50cm, temperature);
         
         LoRa_WakeUp();
         LoRa_SendPacket(&packet);
@@ -86,4 +86,16 @@ static void WakeUpFromLowPower(void) {
     CLK_PeripheralClockConfig(CLK_Peripheral_GPIOA, ENABLE);
     CLK_PeripheralClockConfig(CLK_Peripheral_SPI1, ENABLE);
     ADC_WakeUp();
+}
+
+static void PrepareDataPacket(LoRaPacket* packet, float m10, float m30, float m50, float temp) {
+    packet->preamble = DATA_PREAMBLE;
+    packet->node_id = NODE_ID;
+    packet->slot_id = TDMA_GetMySlot();
+    packet->moisture_10cm = m10;
+    packet->moisture_30cm = m30;
+    packet->moisture_50cm = m50;
+    packet->temperature = temp;
+    packet->cycle_counter = TDMA_GetCycleCounter();
+    packet->crc = LoRa_CalculateCRC((uint8_t*)packet, sizeof(LoRaPacket) - 2);
 }

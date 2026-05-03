@@ -13,4 +13,10 @@ void Kalman_InitAll(void);
 float Kalman_FilterMoisture(float raw_value, uint8_t sensor_index);
 float Kalman_FilterTemperature(float raw_value);
 
+void Kalman_SetResidualThreshold(KalmanFilter* kf, float threshold);
+void Kalman_SetOutlierWeight(KalmanFilter* kf, float weight);
+uint8_t Kalman_WasLastOutlier(KalmanFilter* kf);
+uint8_t Kalman_GetOutlierCount(KalmanFilter* kf);
+float Kalman_GetLastResidual(KalmanFilter* kf);
+
 #endif

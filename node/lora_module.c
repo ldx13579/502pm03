@@ -56,7 +56,6 @@ void LoRa_SetPower(uint8_t power) {
 }
 
 void LoRa_SendPacket(LoRaPacket* packet) {
-    packet->preamble = 0xAA;
     packet->crc = LoRa_CalculateCRC((uint8_t*)packet, sizeof(LoRaPacket) - 2);
     
     GPIO_ResetBits(GPIOB, GPIO_Pin_0);
@@ -84,7 +83,7 @@ uint8_t LoRa_ReceivePacket(LoRaPacket* packet, uint32_t timeout) {
             }
             GPIO_SetBits(GPIOB, GPIO_Pin_0);
             
-            if (packet->preamble == 0xAA) {
+            if (packet->preamble == SYNC_PREAMBLE || packet->preamble == DATA_PREAMBLE) {
                 uint16_t calculated_crc = LoRa_CalculateCRC((uint8_t*)packet, sizeof(LoRaPacket) - 2);
                 if (calculated_crc == packet->crc) {
                     return 1;

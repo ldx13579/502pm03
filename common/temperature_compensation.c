@@ -3,6 +3,10 @@
 #include <math.h>
 
 static CalibrationParams sensor_calibration[SENSOR_COUNT];
+static uint8_t dynamic_calibration_active = 0;
+static float temperature_history[CALIBRATION_SAMPLES];
+static uint8_t temp_history_index = 0;
+static uint8_t temp_history_count = 0;
 
 void TempComp_Init(void) {
     memset(sensor_calibration, 0, sizeof(sensor_calibration));
@@ -10,12 +14,23 @@ void TempComp_Init(void) {
         sensor_calibration[i].slope = 1.0f;
         sensor_calibration[i].intercept = 0.0f;
         sensor_calibration[i].temp_coefficient = 0.001f;
+        sensor_calibration[i].last_temp = 25.0f;
+        sensor_calibration[i].sample_count = 0;
+        sensor_calibration[i].temp_sum = 0.0f;
+        memset(sensor_calibration[i].reading_sum, 0, sizeof(sensor_calibration[i].reading_sum));
     }
+    
+    memset(temperature_history, 0, sizeof(temperature_history));
+    temp_history_index = 0;
+    temp_history_count = 0;
+    dynamic_calibration_active = 0;
 }
 
 void TempComp_SetCalibrationParams(uint8_t sensor_index, CalibrationParams* params) {
     if (sensor_index < SENSOR_COUNT && params != NULL) {
-        memcpy(&sensor_calibration[sensor_index], params, sizeof(CalibrationParams));
+        sensor_calibration[sensor_index].slope = params->slope;
+        sensor_calibration[sensor_index].intercept = params->intercept;
+        sensor_calibration[sensor_index].temp_coefficient = params->temp_coefficient;
     }
 }
 
@@ -25,6 +40,15 @@ float TempComp_ApplyCompensation(float raw_moisture, float temperature, uint8_t 
     }
     
     CalibrationParams* params = &sensor_calibration[sensor_index];
+    params->last_temp = temperature;
+    
+    if (dynamic_calibration_active) {
+        temperature_history[temp_history_index] = temperature;
+        temp_history_index = (temp_history_index + 1) % CALIBRATION_SAMPLES;
+        if (temp_history_count < CALIBRATION_SAMPLES) {
+            temp_history_count++;
+        }
+    }
     
     float temp_correction = params->temp_coefficient * (temperature - 25.0f);
     float compensated = params->slope * raw_moisture + params->intercept - temp_correction;
@@ -72,8 +96,14 @@ void TempComp_PerformCalibration(float raw_values[], float reference_values[], f
         sum_temp_residual += residual * temp_diff;
     }
     
-    if (fabs(sum_temp) > 0.0001f) {
-        sensor_calibration[sensor_index].temp_coefficient = sum_temp_residual / (sum_temp - count * avg_temp * avg_temp);
+    float temp_variance = 0.0f;
+    for (uint8_t i = 0; i < count; i++) {
+        float diff = temperatures[i] - avg_temp;
+        temp_variance += diff * diff;
+    }
+    
+    if (fabs(temp_variance) > 0.0001f) {
+        sensor_calibration[sensor_index].temp_coefficient = sum_temp_residual / temp_variance;
     } else {
         sensor_calibration[sensor_index].temp_coefficient = 0.001f;
     }
@@ -84,4 +114,104 @@ CalibrationParams* TempComp_GetCalibrationParams(uint8_t sensor_index) {
         return &sensor_calibration[sensor_index];
     }
     return NULL;
+}
+
+void TempComp_StartDynamicCalibration(void) {
+    dynamic_calibration_active = 1;
+    temp_history_index = 0;
+    temp_history_count = 0;
+    memset(temperature_history, 0, sizeof(temperature_history));
+}
+
+void TempComp_StopDynamicCalibration(void) {
+    dynamic_calibration_active = 0;
+}
+
+uint8_t TempComp_AddCalibrationSample(float raw_moisture, float temperature, uint8_t sensor_index) {
+    if (sensor_index >= SENSOR_COUNT) {
+        return 0;
+    }
+    
+    CalibrationParams* params = &sensor_calibration[sensor_index];
+    
+    if (params->sample_count >= CALIBRATION_SAMPLES) {
+        return 0;
+    }
+    
+    params->temp_sum += temperature;
+    params->reading_sum[sensor_index] += raw_moisture;
+    params->sample_count++;
+    
+    if (params->sample_count >= TEMP_COMP_MIN_SAMPLES) {
+        return 1;
+    }
+    return 0;
+}
+
+uint8_t TempComp_IsConstantTemperature(float current_temp) {
+    if (temp_history_count < TEMP_COMP_MIN_SAMPLES) {
+        return 0;
+    }
+    
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    
+    for (uint8_t i = 0; i < temp_history_count; i++) {
+        sum += temperature_history[i];
+        sum_sq += temperature_history[i] * temperature_history[i];
+    }
+    
+    float mean = sum / temp_history_count;
+    float variance = (sum_sq / temp_history_count) - (mean * mean);
+    float std_dev = sqrtf(variance);
+    
+    float current_diff = fabs(current_temp - mean);
+    
+    if (std_dev < TEMP_COMP_CONSTANT_THRESHOLD && current_diff < TEMP_COMP_CONSTANT_THRESHOLD) {
+        return 1;
+    }
+    
+    return 0;
+}
+
+void TempComp_UpdateCoefficients(uint8_t sensor_index) {
+    if (sensor_index >= SENSOR_COUNT) {
+        return;
+    }
+    
+    CalibrationParams* params = &sensor_calibration[sensor_index];
+    
+    if (params->sample_count < TEMP_COMP_MIN_SAMPLES) {
+        return;
+    }
+    
+    float avg_temp = params->temp_sum / params->sample_count;
+    float temp_diff = avg_temp - 25.0f;
+    
+    if (fabs(temp_diff) > 0.1f) {
+        float new_coeff = params->temp_coefficient * 0.9f + (params->intercept / (temp_diff * 100.0f)) * 0.1f;
+        
+        if (new_coeff > 0.01f) new_coeff = 0.01f;
+        if (new_coeff < -0.01f) new_coeff = -0.01f;
+        
+        params->temp_coefficient = new_coeff;
+    }
+}
+
+uint8_t TempComp_GetSampleCount(uint8_t sensor_index) {
+    if (sensor_index >= SENSOR_COUNT) {
+        return 0;
+    }
+    return sensor_calibration[sensor_index].sample_count;
+}
+
+void TempComp_ResetSamples(uint8_t sensor_index) {
+    if (sensor_index >= SENSOR_COUNT) {
+        return;
+    }
+    
+    CalibrationParams* params = &sensor_calibration[sensor_index];
+    params->sample_count = 0;
+    params->temp_sum = 0.0f;
+    memset(params->reading_sum, 0, sizeof(params->reading_sum));
 }
