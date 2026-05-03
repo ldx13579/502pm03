@@ -179,7 +179,7 @@ void AdaptiveSampling_AddSample(float moisture_10cm, float moisture_30cm, float 
                                                               sampling_state.stddev_50cm);
         
         if (is_outlier_10 || is_outlier_30 || is_outlier_50) {
-            sampling_state.history[(idx == 0 ? MOISTURE_HISTORY_SIZE - 1 : idx - 1)].is_outlier = 1;
+            sampling_state.history[idx].is_outlier = 1;
             sampling_state.outlier_count++;
         }
     }

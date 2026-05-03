@@ -86,9 +86,7 @@ void SoilClassifier_AddData(uint8_t node_id, float m10, float m30, float m50, ui
             result->stable_count = 1;
         }
         
-        if (confidence >= CLASSIFIER_MIN_CONFIDENCE_FOR_UPDATE) {
-            SoilClassifier_UpdateWeightedThresholds(node_id, new_type, confidence);
-        }
+        SoilClassifier_UpdateWeightedThresholds(node_id, new_type, confidence);
         
         if (result->stable_count >= 3) {
             result->type = new_type;

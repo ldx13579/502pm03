@@ -111,43 +111,121 @@ static void PrintSamplingStatus(void) {
            change_rate, in_ulp ? "Active" : "Inactive", (unsigned int)outlier_count);
 }
 
+static volatile uint8_t stop_mode_active = 0;
+static volatile uint32_t stop_mode_ticks = 0;
+static volatile uint8_t wakeup_reason = 0;
+
+#define WAKEUP_REASON_TIMER 1
+#define WAKEUP_REASON_SLOT  2
+
+static void ConfigureStopModeTimer(uint32_t duration_ms) {
+    uint16_t prescaler = 0;
+    uint16_t reload_value = 0;
+    
+    if (duration_ms <= 65535) {
+        prescaler = TIM2_Prescaler_16;
+        reload_value = (uint16_t)(duration_ms * 1000);
+    } else if (duration_ms <= 655350) {
+        prescaler = TIM2_Prescaler_128;
+        reload_value = (uint16_t)(duration_ms * 125);
+    } else {
+        prescaler = TIM2_Prescaler_1024;
+        uint32_t ticks = duration_ms / 64;
+        if (ticks > 65535) ticks = 65535;
+        reload_value = (uint16_t)ticks;
+    }
+    
+    TIM2_ITConfig(TIM2_IT_Update, DISABLE);
+    TIM2_Cmd(DISABLE);
+    
+    TIM2_TimeBaseInit(prescaler, TIM2_CounterMode_Up, reload_value);
+    
+    TIM2_ClearITPendingBit(TIM2_IT_Update);
+    TIM2_ITConfig(TIM2_IT_Update, ENABLE);
+    
+    TIM2_SelectInputTrigger(TIM2_TRGSelection_TIM5);
+    TIM2_UpdateRequestConfig(TIM2_UpdateSource_Global);
+}
+
+static void ReinitializePeripheralsAfterWakeup(void) {
+    CLK_SYSCLKDivConfig(CLK_SYSCLKDiv_1);
+    
+    PWR_UltraLowPowerCmd(DISABLE);
+    PWR_PVDCmd(ENABLE);
+    PWR_FastWakeUpCmd(DISABLE);
+    
+    CLK_PeripheralClockConfig(CLK_Peripheral_GPIOA, ENABLE);
+    CLK_PeripheralClockConfig(CLK_Peripheral_GPIOB, ENABLE);
+    CLK_PeripheralClockConfig(CLK_Peripheral_SPI1, ENABLE);
+    CLK_PeripheralClockConfig(CLK_Peripheral_ADC1, ENABLE);
+    
+    GPIO_Init(GPIOA, GPIO_Pin_5 | GPIO_Pin_6 | GPIO_Pin_7, GPIO_Mode_Out_PP_High_Fast);
+    GPIO_Init(GPIOB, GPIO_Pin_0, GPIO_Mode_Out_PP_High_Fast);
+    GPIO_Init(GPIOB, GPIO_Pin_1, GPIO_Mode_In_PU_No_IT);
+    
+    ADC_DeInit();
+    ADC_Init(ADC_ConversionMode_Single);
+    ADC_Cmd(ENABLE);
+    
+    TIM2_DeInit();
+    TIM2_TimeBaseInit(TIM2_Prescaler_1, TIM2_CounterMode_Up, 16000);
+    TIM2_ITConfig(TIM2_IT_Update, ENABLE);
+    TIM2_Cmd(ENABLE);
+}
+
 static void EnterStopModeAfterSampling(void) {
     uint32_t current_interval = AdaptiveSampling_GetCurrentInterval();
+    uint32_t next_slot_ms = TDMA_SLOT_DURATION * TDMA_SLOT_COUNT;
+    uint32_t sleep_duration = (current_interval < next_slot_ms) ? current_interval : next_slot_ms;
     
-    printf("Entering stop mode for %u seconds...\n", (unsigned int)(current_interval / 1000));
+    printf("Entering stop mode for %u seconds...\n", (unsigned int)(sleep_duration / 1000));
+    
+    stop_mode_active = 1;
+    stop_mode_ticks = sleep_duration;
+    wakeup_reason = 0;
     
     AdaptiveSampling_PrepareForStopMode();
+    
+    ConfigureStopModeTimer(sleep_duration);
+    
+    ADC_EnterLowPower();
+    LoRa_EnterSleepMode();
+    
+    CLK_PeripheralClockConfig(CLK_Peripheral_SPI1, DISABLE);
+    CLK_PeripheralClockConfig(CLK_Peripheral_ADC1, DISABLE);
+    
+    PWR_PVDCmd(DISABLE);
+    PWR_UltraLowPowerCmd(ENABLE);
+    PWR_FastWakeUpCmd(ENABLE);
     
     SamplingRate rate = AdaptiveSampling_GetRate();
     if (rate == SAMPLING_STABLE) {
         CLK_SYSCLKDivConfig(CLK_SYSCLKDiv_8);
     }
     
-    uint32_t remaining_ms = current_interval;
-    uint32_t next_slot_ms = TDMA_SLOT_DURATION * TDMA_SLOT_COUNT;
+    TIM2_Cmd(ENABLE);
     
-    uint32_t sleep_duration = (remaining_ms < next_slot_ms) ? remaining_ms : next_slot_ms;
+    enableInterrupts();
+    halt();
     
-    uint32_t wakeup_tick = system_tick + sleep_duration;
+    HandleWakeup();
+}
+
+static void HandleWakeup(void) {
+    disableInterrupts();
     
-    while (system_tick < wakeup_tick && !TDMA_IsMySlot()) {
-        wfi();
-        system_tick++;
-    }
+    stop_mode_active = 0;
+    
+    ReinitializePeripheralsAfterWakeup();
     
     if (AdaptiveSampling_IsInUltraLowPower()) {
         AdaptiveSampling_ExitUltraLowPower();
-    } else {
-        CLK_SYSCLKDivConfig(CLK_SYSCLKDiv_1);
-        PWR_UltraLowPowerCmd(DISABLE);
-        PWR_PVDCmd(ENABLE);
-        
-        CLK_PeripheralClockConfig(CLK_Peripheral_SPI1, ENABLE);
-        CLK_PeripheralClockConfig(CLK_Peripheral_ADC1, ENABLE);
-        CLK_PeripheralClockConfig(CLK_Peripheral_GPIOA, ENABLE);
     }
     
-    printf("Woke up from stop mode.\n");
+    enableInterrupts();
+    
+    printf("Woke up from stop mode. Reason: %s\n",
+           wakeup_reason == WAKEUP_REASON_TIMER ? "Timer" : "Slot");
 }
 
 static void PrepareDataPacket(LoRaPacket* packet, float m10, float m30, float m50, float temp) {
@@ -165,7 +243,16 @@ static void PrepareDataPacket(LoRaPacket* packet, float m10, float m30, float m5
 INTERRUPT_HANDLER(TIM2_UPD_OVF_TRG_BRK_IRQHandler, 19) {
     if (TIM2_GetITStatus(TIM2_IT_Update) != RESET) {
         TIM2_ClearITPendingBit(TIM2_IT_Update);
-        TDMA_UpdateSlotCounter();
-        system_tick++;
+        
+        if (stop_mode_active) {
+            wakeup_reason = WAKEUP_REASON_TIMER;
+        } else {
+            TDMA_UpdateSlotCounter();
+            system_tick++;
+            
+            if (TDMA_IsMySlot()) {
+                wakeup_reason = WAKEUP_REASON_SLOT;
+            }
+        }
     }
 }

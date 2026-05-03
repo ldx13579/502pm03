@@ -5,7 +5,6 @@
 #include "config.h"
 #include "types.h"
 
-#define CLASSIFIER_MIN_CONFIDENCE_FOR_UPDATE 0.3f
 #define CLASSIFIER_CONFIDENCE_WEIGHT_ALPHA 0.3f
 
 typedef struct {
